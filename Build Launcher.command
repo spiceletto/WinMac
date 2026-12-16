@@ -21,5 +21,7 @@ cp "$src/update.sh" "$bundle/Resources/"
 cp "$src/Info.plist" "$bundle/"
 plutil -replace CFBundleShortVersionString -string "$version" "$bundle/Info.plist"
 mv -f "$work/WinMac" "$bundle/MacOS/"
+# A synced Desktop folder adds FinderInfo to the app folder; codesign refuses it.
+xattr -cr WinMac.app
 codesign --force --sign - WinMac.app
 echo "Open WinMac.app next to setup.sh to play."
