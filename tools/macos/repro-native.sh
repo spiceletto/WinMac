@@ -7,24 +7,36 @@ set -u
 [ -n "${1:-}" ] || { echo "usage: $0 <the game's executable> [winmac arguments]" >&2; exit 2; }
 exe="$1"; shift
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
+# Match setup.sh for both halves of the optional bridge. The controller and
+# capture code are compiled into the same library as the upscaler adapter.
+fsr_stale() {
+    local input
+    for input in "$REPO/tools/macos/metal-bridge.sh" "$REPO/tools/macos/fsr4/build.sh" \
+                 "$REPO/tools/metal/bridge"/dualsense*.m "$REPO/tools/metal/bridge"/*.h \
+                 "$REPO/tools/metal/bridge/msc-worker.c" \
+                 "$REPO/tools/metal/fg-projection/projected.h" "$REPO/tools/metal/frame-replay"/*capture.h; do
+        [[ $input -nt $1 || $input -nt $2 ]] && return 0
+    done
+    return 1
+}
 # WINMAC_FSR4=1 (or 412): FSR 4.1.2 INT8 Lite upscales in MetalFX temporal's place (tools/macos/fsr4/README.md). It
 # needs the optional bridge in target/metal-fsr4 and its runtime folder, which sh tools/macos/fsr4/install.sh makes.
-# WINMAC_FSR4_MODE picks the model (lite, lite-pixfix, full, full-exact, full-lossy, and lite-rg and full-rg with
-# the port's v4.7 release). An explicit BRIDGE_DIR or
-# WINMAC_METAL_DLL still wins.
+# WINMAC_FSR4_MODE picks the model (lite, lite-pixfix, full, full-exact, full-lossy,
+# plus lite-rg and full-rg with the port's v4.7 release).
+# The launcher's wired speaker bridge is the fallback for a missing or stale
+# FSR build. Other explicit bridge directories and DLL overrides still win.
 case "${WINMAC_FSR4:-0}" in
     1|412)
-        if [ -z "${BRIDGE_DIR:-}" ] && [ -z "${WINMAC_METAL_DLL:-}" ]; then
+        if [ -z "${WINMAC_METAL_DLL:-}" ] && {
+            [ -z "${BRIDGE_DIR:-}" ] ||
+            { [ "${BRIDGE_DIR:-}" = metal-speaker-trial ] && [ "${WINMAC_DUALSENSE_SPEAKER:-0}" = 1 ]; }
+        }; then
             fsr_dll="$REPO/target/metal-fsr4/x86_64-windows/winmac_metal.dll"
-            fsr_stale=0
-            for src in "$REPO"/tools/metal/bridge/*.h "$REPO/tools/metal/fg-projection/projected.h" \
-                       "$REPO/tools/macos/metal-bridge.sh" "$REPO/tools/macos/fsr4/build.sh"; do
-                [ "$src" -nt "$fsr_dll" ] && fsr_stale=1
-            done
-            if [ -s "$fsr_dll" ] && [ "$fsr_stale" = 1 ]; then
+            fsr_so="$REPO/target/metal-fsr4/x86_64-unix/winmac_metal.so"
+            if [ -s "$fsr_dll" ] && fsr_stale "$fsr_dll" "$fsr_so"; then
                 # A bridge older than the program reads the wrong fields (docs/tuning.md, "When something is wrong").
                 echo "repro-native: the FSR 4 bridge is older than its source (sh tools/macos/fsr4/install.sh builds it again); MetalFX temporal upscales" >&2
-            elif [ -s "$REPO/target/metal-fsr4/x86_64-unix/winmac_metal.so" ] && [ -s "$fsr_dll" ]; then
+            elif [ -s "$fsr_so" ] && [ -s "$fsr_dll" ]; then
                 BRIDGE_DIR=metal-fsr4
             else
                 echo "repro-native: FSR 4 is not installed (WinMac.app: System, FSR 4 upscaler; or sh tools/macos/fsr4/install.sh); MetalFX temporal upscales" >&2
@@ -40,8 +52,16 @@ BRIDGE_DIR="${BRIDGE_DIR:-metal}"                       # a folder under target/
 d() { eval "[ -n \"\${$1+x}\" ]" || export "$1=$2"; }
 d WINMAC_GPU metal
 d WINMAC_METAL_DLL "Z:$(echo "$REPO" | tr '/' '\\')\\target\\$BRIDGE_DIR\\x86_64-windows\\winmac_metal.dll"
+d WINMAC_METAL_DYLIB "$REPO/target/$BRIDGE_DIR/arm64-unix/winmac_metal.dylib"
 export WINEDLLPATH="$REPO/target/$BRIDGE_DIR:${WINEDLLPATH:-}"
-d WINMAC_MSC_LIB "$REPO/target/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"
+if [ -z "${WINMAC_MSC_LIB+x}" ]; then
+    _msc_default="$REPO/target/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"
+    if [ -n "${WINE:-}" ]; then
+        _msc_wine="$(dirname "$WINE")/../lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"
+        [ -f "$_msc_wine" ] && _msc_default="$_msc_wine"
+    fi
+    export WINMAC_MSC_LIB="$_msc_default"
+fi
 d WINMAC_NATIVE_CLEAR_LOOPS 1
 d WINMAC_NATIVE_SSE4A 1
 d WINMAC_METAL_MEMLOG 1
@@ -55,8 +75,8 @@ if [ "${WINMAC_APPLE78:-0}" = 1 ] && [ "$WINMAC_GPU" = metal ]; then
         1007|1008)
             d WINMAC_OUTPUT 1280x720
             d WINMAC_METAL_RETINA 0
-            # On M2, fence indirect arguments after a possible GPU write.
-            if [ "$family" = 1008 ]; then d WINMAC_METAL_DIRECT_INDIRECT_COMPUTE 2; fi
+            # On M2, keep fences across barriers but batch indirect reads of the same buffer.
+            if [ "$family" = 1008 ]; then d WINMAC_METAL_DIRECT_INDIRECT_COMPUTE 4; fi
             echo "WinMac: Apple GPU family $family, M1/M2 profile enabled" >&2 ;;
         0|'') echo "WinMac: GPU family unavailable, skipping M1/M2 profile. Rebuild the Metal bridge." >&2 ;;
     esac

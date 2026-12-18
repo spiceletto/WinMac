@@ -5,15 +5,17 @@ let root = Bundle.main.bundleURL.deletingLastPathComponent()
 let fm = FileManager.default
 let logs = root.appendingPathComponent("bench-logs")
 let shaderAdvice = """
-WinMac translates shaders from the game’s shader pack before play. The first scan can take several minutes. Later starts skip it when the pack and translation settings match.
+WinMac translates shaders from the game’s shader pack before play, pre-warming Metal IR and standalone compute pipelines. The first scan can take a few minutes; later starts skip it when the pack and settings match.
 
-The in-game Pipelines counter tracks separate work. Metal builds pipelines as scenes load. The first few runs can be slow, and new effects can add more work later.
+To avoid in-game pipeline stutters altogether, use Graphics → Prepare all pipelines (or select All pipelines before launch) to prebuild the full Metal pipeline archive outside the game.
 """
 
 @MainActor
 final class Session: ObservableObject {
+    private let defaults: UserDefaults
+    let profile: LaunchProfile
     @Published var settings: Settings {
-        didSet { UserDefaults.standard.set(try? JSONEncoder().encode(settings), forKey: "settings") }
+        didSet { defaults.set(try? JSONEncoder().encode(settings), forKey: profile.key) }
     }
     @Published var running = false
     @Published var settingUp = false
@@ -26,17 +28,15 @@ final class Session: ObservableObject {
     private var temporary = false
     private var timer: Timer?
 
-    init() {
-        var saved = (try? JSONDecoder().decode(Settings.self, from: UserDefaults.standard.data(forKey: "settings") ?? Data())) ?? Settings()
-        saved.migrateAspectRatio()
-        for id in ["WINMAC_HOST_PADS", "WINMAC_ONE_PAD", "WINMAC_PROMPTS"] {
-            if let value = saved.extra.removeValue(forKey: id) {
-                saved.values[id] = ["ps4", "ps5"].contains(value) ? "playstation" : value
-            }
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        do {
+            profile = try LaunchProfile(path: ProcessInfo.processInfo.environment["WM_LAUNCHER_PRESET"])
+        } catch {
+            FileHandle.standardError.write(Data("Cannot open launcher preset. Check its path and settings.\n".utf8))
+            exit(EXIT_FAILURE)
         }
-        // Older launchers saved Balanced as an explicit menu choice.
-        if saved.values[renderQuality.id] == "balanced" { saved.values[renderQuality.id] = nil }
-        settings = saved
+        settings = profile.restore(defaults.data(forKey: profile.key))
     }
 
     var checks: [(String, Bool)] {
@@ -74,7 +74,8 @@ final class Session: ObservableObject {
         guard let end = try? file.seekToEnd() else { return }
         try? file.seek(toOffset: end > 12000 ? end - 12000 : 0)
         if let data = try? file.read(upToCount: 12000) {
-            output = String(decoding: data, as: UTF8.self)
+            let tail = String(decoding: data, as: UTF8.self)
+            if output != tail { output = tail }
         }
     }
 
@@ -82,11 +83,11 @@ final class Session: ObservableObject {
         if temporary, !running, let log { try? fm.removeItem(at: log) }
     }
 
-    func start(prepareRecent: Bool = false) {
+    func start(prepareRecent: Bool = false, prewarmMode: String? = nil) {
         guard !running else { return }
         if let issue = settings.problem(root: root) { error = issue; return }
         if checks.contains(where: { !$0.1 }) { error = "Missing components. See System for setup instructions."; return }
-        run(settings.process(root: root, prepareRecent: prepareRecent), setup: false)
+        run(settings.process(root: root, prepareRecent: prepareRecent, prewarmMode: prewarmMode), setup: false)
     }
 
     func setup() {

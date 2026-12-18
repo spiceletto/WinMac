@@ -1,4 +1,4 @@
-//! Ported from LARP (github.com/larpcity/larp, GPL-3.0-or-later).
+//! Ported from earlier GPL-3.0-or-later projects (see NOTICE).
 //!
 //! Keyboard key caps, PlayStation symbols or Nintendo labels in place of the title's Xbox
 //! button pictures.
@@ -897,7 +897,7 @@ fn controls(number: u32) -> Option<&'static [PadControl]> {
 
 /// The class name prefix a live icon looks up each frame it is on the stage, followed by its icon
 /// number: the prompt hook records the lookup, so the input can follow what the prompts show.
-pub(crate) const SHOWN_CLASS: &[u8] = b"larp_look.Shown";
+pub(crate) const SHOWN_CLASS: &[u8] = b"wm_look.Shown";
 
 /// How long after its last report a live icon counts as on the screen, in microseconds. A live icon
 /// reports every frame, so a prompt that has gone stops counting after this.
@@ -919,7 +919,7 @@ fn shown_class(number: u32) -> Vec<u8> {
     name
 }
 
-/// The icon number a shown-class lookup names, from `larp_look.Shown<number>`.
+/// The icon number a shown-class lookup names, from `wm_look.Shown<number>`.
 #[cfg_attr(
     not(any(windows, test)),
     expect(dead_code, reason = "only the Windows hook records shown prompt icons")
@@ -1214,19 +1214,19 @@ pub(crate) const LIVE_PLATFORM: &[u8] = b"platform_live";
 
 /// The class a live icon looks up each frame; the lookup hook answers it
 /// with the marker of the look picked now ([`LOOK_MARKERS`]).
-pub(crate) const LOOK_PROBE: &[u8] = b"larp_look.Current";
+pub(crate) const LOOK_PROBE: &[u8] = b"wm_look.Current";
 
 /// One empty class per look of [`LOOKS`], for the probe to answer with.
 pub(crate) const LOOK_MARKERS: [&[u8]; LOOKS.len()] = [
-    b"larp_look.L0",
-    b"larp_look.L1",
-    b"larp_look.L2",
-    b"larp_look.L3",
-    b"larp_look.L4",
+    b"wm_look.L0",
+    b"wm_look.L1",
+    b"wm_look.L2",
+    b"wm_look.L3",
+    b"wm_look.L4",
 ];
 
 /// The base of the live icon classes.
-const LIVE_BASE: &[u8] = b"larp_live.LiveIcon";
+const LIVE_BASE: &[u8] = b"wm_live.LiveIcon";
 
 /// The class name of icon `number` under `platform`.
 pub(crate) fn icon_class(platform: &[u8], number: u32) -> Vec<u8> {
@@ -1271,12 +1271,12 @@ fn live_classes(
     }
     let base = abc.class_name(LIVE_BASE)?;
     let slots = std::array::from_fn::<_, { LOOKS.len() }, _>(|i| {
-        abc.qname(b"", format!("larpLook{i}").as_bytes())
+        abc.qname(b"", format!("wmLook{i}").as_bytes())
     });
-    let shown_slot = abc.qname(b"", b"larpShown");
+    let shown_slot = abc.qname(b"", b"wmShown");
     let mut all_slots = slots.to_vec();
     all_slots.push(shown_slot);
-    let frame = abc.qname(b"", b"larpFrame");
+    let frame = abc.qname(b"", b"wmFrame");
     let add_child = abc.qname(b"", b"addChild");
     let remove_children = abc.qname(b"", b"removeChildren");
     let add_listener = abc.qname(b"", b"addEventListener");
@@ -1330,7 +1330,7 @@ fn live_classes(
         locals: LOOKS.len() as u32 + 2,
         code,
     };
-    // larpFrame(event): on the stage, the icon says which prompt the player can see now (the marker
+    // wmFrame(event): on the stage, the icon says which prompt the player can see now (the marker
     // class the hook records); the look picked now is the marker the probe gives; each look's instance
     // is visible when it is that look's, the Xbox one also when the probe gives no alternate marker.
     let report = Code::new()
@@ -2148,14 +2148,14 @@ mod tests {
     fn a_shown_class_names_its_icon_number() {
         use super::{SHOWN_CLASS, shown_class, shown_number};
         assert_eq!(shown_class(37), [SHOWN_CLASS, b"37"].concat());
-        assert_eq!(shown_number(b"larp_look.Shown37"), Some(37));
-        assert_eq!(shown_number(b"larp_look.Shown30"), Some(30));
+        assert_eq!(shown_number(b"wm_look.Shown37"), Some(37));
+        assert_eq!(shown_number(b"wm_look.Shown30"), Some(30));
         for bad in [
-            b"larp_look.Shown".as_slice(),
-            b"larp_look.Shownx",
-            b"larp_look.Shown999",
-            b"larp_look.Shown64",
-            b"larp_look.Current",
+            b"wm_look.Shown".as_slice(),
+            b"wm_look.Shownx",
+            b"wm_look.Shown999",
+            b"wm_look.Shown64",
+            b"wm_look.Current",
             b"platform_live.input_icons.Main_Button_37",
         ] {
             assert_eq!(shown_number(bad), None, "{}", String::from_utf8_lossy(bad));
@@ -2193,8 +2193,8 @@ mod tests {
         assert!(exported.iter().all(|look| look.numbers & (1 << 30) != 0));
         assert!(
             combined
-                .windows(b"LarpStored_Main_Button_30".len())
-                .any(|s| s == b"LarpStored_Main_Button_30"),
+                .windows(b"WmStored_Main_Button_30".len())
+                .any(|s| s == b"WmStored_Main_Button_30"),
             "old AS3 definition moved aside"
         );
         for (id, class) in original.classes().unwrap() {
@@ -2231,10 +2231,10 @@ mod tests {
             b"platform_live.input_icons",
             b"removeChildren",
             b"enterFrame",
-            b"larp_look.Current",
-            b"larp_look.Shown30",
-            b"larpLook4",
-            b"larpShown",
+            b"wm_look.Current",
+            b"wm_look.Shown30",
+            b"wmLook4",
+            b"wmShown",
             b"stage",
         ] {
             assert!(
