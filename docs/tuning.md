@@ -695,5 +695,3 @@ measurement of time blocked on compilation.
   `MTL4CounterHeap` timestamps (`writeTimestampIntoHeap:`) drain prior GPU work
   in the command buffer; use `WINMAC_METAL_GPU_TIMES=1..4` for pass attribution
   and leave it off (`0`) when benchmarking frame rate.
-
-
