@@ -56,7 +56,7 @@ if [ "${RAYS_PLUS:-}" != 1 ] && [ -n "$picked" ]; then
 fi
 [ -n "$picked" ] && d WINMAC_SHADER_REPLACE "$picked"
 # With the console's structure builder not called, tracing counts as held back, so the launcher's WINMAC_RAY_SKIP
-# (default activate,shadow) would leave out the screen probes' ray choice in every frame; 0 runs it. And the two
+# (default resolve,activate,shadow) would leave out the ray passes in every frame; 0 runs them. And the two
 # stand-ins for rays that never hit are off: WINMAC_AMBIENT (an even fill light) and WINMAC_ALPHA_LIGHT (clears the
 # fog and glass light volume). WINMAC_AMBIENT=estimate WINMAC_ALPHA_LIGHT=0 put the launcher's back.
 d WINMAC_RAY_SKIP 0

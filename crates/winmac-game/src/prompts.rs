@@ -14,6 +14,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use winmac_core::pad::{
     PadControl, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
@@ -58,7 +60,7 @@ impl Style {
     ) -> Result<Vec<u8>, Refusal> {
         match self {
             Self::KeyCaps => key_caps(movie, glyph),
-            Self::MenuKeys => key_caps_with_bound(movie, BOUND_KEYS.get().map(|(_, menu)| menu.as_slice()), glyph),
+            Self::MenuKeys => key_caps_with_bound(movie, BOUND_KEYS.get().map(|(_, menu)| menu.as_slice()), glyph, None),
             Self::PlayStation => playstation::playstation(movie, glyph),
             Self::Nintendo => nintendo::nintendo(movie, glyph),
         }
@@ -269,9 +271,9 @@ pub fn use_spin_key(virtual_key: u8) {
     let _ = SPIN_KEY.set(virtual_key);
 }
 
-/// The label an icon has as the hotwire's key, if it is one of [`SPIN_ICONS`] and the key is set.
-fn spin_label(number: u32) -> Option<&'static str> {
-    SPIN_ICONS.contains(&number).then(|| SPIN_KEY.get().copied().and_then(key_label)).flatten()
+/// The label an icon has as the hotwire's key, if it is one of [`SPIN_ICONS`] and `key` is set.
+fn spin_label(number: u32, key: Option<u8>) -> Option<&'static str> {
+    SPIN_ICONS.contains(&number).then(|| key.and_then(key_label)).flatten()
 }
 
 /// Has the prompts show `keys` (each control's keys, first choice first)
@@ -893,6 +895,83 @@ fn controls(number: u32) -> Option<&'static [PadControl]> {
         .map(|(_, controls)| *controls)
 }
 
+/// The class name prefix a live icon looks up each frame it is on the stage, followed by its icon
+/// number: the prompt hook records the lookup, so the input can follow what the prompts show.
+pub(crate) const SHOWN_CLASS: &[u8] = b"larp_look.Shown";
+
+/// How long after its last report a live icon counts as on the screen, in microseconds. A live icon
+/// reports every frame, so a prompt that has gone stops counting after this.
+const SHOWN_LIVE_US: u64 = 500_000;
+
+/// When each icon number was last reported on the screen (`0`: never), in microseconds since
+/// [`SHOWN_CLOCK`] started.
+static SHOWN_AT_US: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+static SHOWN_CLOCK: OnceLock<Instant> = OnceLock::new();
+
+fn shown_now_us() -> u64 {
+    SHOWN_CLOCK.get_or_init(Instant::now).elapsed().as_micros() as u64 + 1
+}
+
+/// The class name a live icon looks up each frame it is on the stage.
+fn shown_class(number: u32) -> Vec<u8> {
+    let mut name = SHOWN_CLASS.to_vec();
+    name.extend(number.to_string().bytes());
+    name
+}
+
+/// The icon number a shown-class lookup names, from `larp_look.Shown<number>`.
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "only the Windows hook records shown prompt icons")
+)]
+fn shown_number(name: &[u8]) -> Option<u32> {
+    let digits = name.strip_prefix(SHOWN_CLASS)?;
+    if digits.is_empty() || digits.len() > 2 || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let number: u32 = std::str::from_utf8(digits).ok()?.parse().ok()?;
+    (usize::try_from(number).is_ok_and(|n| n < SHOWN_AT_US.len())).then_some(number)
+}
+
+/// Records that the live icon `number` looked itself up: it is on the screen now.
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "only the Windows hook records shown prompt icons")
+)]
+fn mark_shown(number: u32) {
+    let Ok(at) = usize::try_from(number) else {
+        return;
+    };
+    let Some(slot) = SHOWN_AT_US.get(at) else {
+        return;
+    };
+    if slot.swap(shown_now_us(), Ordering::Relaxed) == 0 {
+        tracing::info!(number, "prompts: prompt icon on screen");
+    }
+}
+
+/// The gamepad controls whose prompt icons are on the screen now, as the live icons report them.
+/// Empty without the prompt hook or when no prompt is shown.
+pub fn shown_controls() -> Vec<PadControl> {
+    let now = shown_now_us();
+    let mut shown: Vec<PadControl> = Vec::new();
+    for (number, at) in SHOWN_AT_US.iter().enumerate() {
+        let seen = at.load(Ordering::Relaxed);
+        if seen == 0 || now.saturating_sub(seen) > SHOWN_LIVE_US {
+            continue;
+        }
+        let Some(controls) = u32::try_from(number).ok().and_then(controls) else {
+            continue;
+        };
+        for &control in controls {
+            if !shown.contains(&control) {
+                shown.push(control);
+            }
+        }
+    }
+    shown
+}
+
 /// How many times each character is placed, anywhere in a movie. `None`
 /// when a placement does not say what it places.
 fn uses(sprites: &[Sprite], timeline: &[Placement]) -> Option<HashMap<u16, u32>> {
@@ -989,13 +1068,21 @@ pub(crate) fn key_caps(
     movie: &[u8],
     glyph: &dyn Fn(char) -> Option<Glyph>,
 ) -> Result<Vec<u8>, Refusal> {
-    key_caps_with_bound(movie, BOUND_KEYS.get().map(|(play, _)| play.as_slice()), glyph)
+    key_caps_with_bound(
+        movie,
+        BOUND_KEYS.get().map(|(play, _)| play.as_slice()),
+        glyph,
+        SPIN_KEY.get().copied(),
+    )
 }
 
+/// `movie` redrawn with `bound`'s keys; `spin_key` draws the hotwire's stick icons as that key
+/// (`None` in menus, where the controls page shows the sticks' own keys).
 fn key_caps_with_bound(
     movie: &[u8],
     bound: Option<&[(PadControl, Vec<u8>)]>,
     glyph: &dyn Fn(char) -> Option<Glyph>,
+    spin_key: Option<u8>,
 ) -> Result<Vec<u8>, Refusal> {
     let Icons { movie, icons } = read_icons(movie)?;
     // The font is asked for each character once; vector mouse icons need no glyphs.
@@ -1005,7 +1092,7 @@ fn key_caps_with_bound(
         let Some(icon_controls) = controls(number) else {
             continue;
         };
-        if let Some(key) = spin_label(number) {
+        if let Some(key) = spin_label(number, spin_key) {
             for character in key.chars() {
                 if asked.insert(character)
                     && let Some(found) = glyph(character)
@@ -1044,7 +1131,7 @@ fn key_caps_with_bound(
         let Some(icon_controls) = controls(*number) else {
             continue;
         };
-        let spin = spin_label(*number);
+        let spin = spin_label(*number, spin_key);
         if spin.is_none() && icon_controls.len() >= 2 && both_sticks_key(bound, icon_controls).is_none() {
             if let Some(layout) = multi_layout_for(bound, icon_controls) {
                 if let Some(multi_bodies) = render_multi_icon(layout, shapes, &glyphs) {
@@ -1186,6 +1273,9 @@ fn live_classes(
     let slots = std::array::from_fn::<_, { LOOKS.len() }, _>(|i| {
         abc.qname(b"", format!("larpLook{i}").as_bytes())
     });
+    let shown_slot = abc.qname(b"", b"larpShown");
+    let mut all_slots = slots.to_vec();
+    all_slots.push(shown_slot);
     let frame = abc.qname(b"", b"larpFrame");
     let add_child = abc.qname(b"", b"addChild");
     let remove_children = abc.qname(b"", b"removeChildren");
@@ -1196,10 +1286,11 @@ fn live_classes(
     let get_definition = abc.qname(b"", b"getDefinition");
     let probe = abc.string(LOOK_PROBE);
     let visible = abc.qname(b"", b"visible");
+    let stage = abc.qname(b"", b"stage");
 
-    // constructor(xbox, keys, playstation, nintendo, menu): one instance each, added as
-    // children; the frame handler run now and on every frame (a weak
-    // listener, so the icon is not kept alive by it).
+    // constructor(xbox, keys, playstation, nintendo, menu, shown): one instance each, added as
+    // children, and the shown marker's class name; the frame handler run now and on every frame (a
+    // weak listener, so the icon is not kept alive by it).
     let mut code = Code::new()
         .getlocal(0)
         .pushscope()
@@ -1213,6 +1304,10 @@ fn live_classes(
     for (index, &slot) in slots.iter().enumerate() {
         code = code.getlocal(0).getlocal(index as u8 + 1).construct(0).setproperty(slot);
     }
+    code = code
+        .getlocal(0)
+        .getlocal(LOOKS.len() as u8 + 1)
+        .setproperty(shown_slot);
     for &slot in &slots {
         code = code.getlocal(0).getlocal(0).getproperty(slot).callpropvoid(add_child, 1);
     }
@@ -1230,17 +1325,31 @@ fn live_classes(
         .callpropvoid(frame, 1)
         .returnvoid();
     let constructor = Body {
-        parameters: LOOKS.len() as u32,
+        parameters: LOOKS.len() as u32 + 1,
         max_stack: 8,
-        locals: LOOKS.len() as u32 + 1,
+        locals: LOOKS.len() as u32 + 2,
         code,
     };
-    // larpFrame(event): the look picked now is the marker the probe gives;
-    // each look's instance is visible when it is that look's, the Xbox one
-    // also when the probe gives no alternate marker.
+    // larpFrame(event): on the stage, the icon says which prompt the player can see now (the marker
+    // class the hook records); the look picked now is the marker the probe gives; each look's instance
+    // is visible when it is that look's, the Xbox one also when the probe gives no alternate marker.
+    let report = Code::new()
+        .getlex(domain)
+        .getproperty(current_domain)
+        .getlocal(0)
+        .getproperty(shown_slot)
+        .callproperty(get_definition, 1)
+        .pop();
+    let skip = i32::try_from(report.0.len()).ok()?;
     let mut code = Code::new()
         .getlocal(0)
         .pushscope()
+        .getlocal(0)
+        .getproperty(stage)
+        .pushnull()
+        .ifeq(skip);
+    code.0.extend(report.0);
+    code = code
         .getlex(domain)
         .getproperty(current_domain)
         .pushstring(probe)
@@ -1266,11 +1375,22 @@ fn live_classes(
         locals: 3,
         code,
     };
-    abc.class(base, &sprite, constructor, &slots, vec![(frame, on_frame)])?;
+    abc.class(base, &sprite, constructor, &all_slots, vec![(frame, on_frame)])?;
 
     let mut live_ancestry = sprite;
     live_ancestry.push(base);
     for (number, classes) in numbers {
+        // The empty class a live icon looks up each frame it is on the stage, so the input knows
+        // which control's prompt the player can see.
+        let shown_qname = abc.class_name(&shown_class(*number))?;
+        let shown_marker = Body {
+            parameters: 0,
+            max_stack: 1,
+            locals: 1,
+            code: Code::new().getlocal(0).pushscope().getlocal(0).constructsuper(0).returnvoid(),
+        };
+        abc.class(shown_qname, &object, shown_marker, &[], Vec::new())?;
+        let shown_string = abc.string(&shown_class(*number));
         let live_name = icon_class(LIVE_PLATFORM, *number);
         for full in std::iter::once(live_name.as_slice()).chain(
             aliases
@@ -1284,10 +1404,13 @@ fn live_classes(
                 let class = abc.class_name(class)?;
                 code = code.getlex(class);
             }
-            code = code.constructsuper(LOOKS.len() as u32).returnvoid();
+            code = code
+                .pushstring(shown_string)
+                .constructsuper(LOOKS.len() as u32 + 1)
+                .returnvoid();
             let constructor = Body {
                 parameters: 0,
-                max_stack: LOOKS.len() as u32 + 1,
+                max_stack: LOOKS.len() as u32 + 2,
                 locals: 1,
                 code,
             };
@@ -2022,6 +2145,24 @@ mod tests {
     }
 
     #[test]
+    fn a_shown_class_names_its_icon_number() {
+        use super::{SHOWN_CLASS, shown_class, shown_number};
+        assert_eq!(shown_class(37), [SHOWN_CLASS, b"37"].concat());
+        assert_eq!(shown_number(b"larp_look.Shown37"), Some(37));
+        assert_eq!(shown_number(b"larp_look.Shown30"), Some(30));
+        for bad in [
+            b"larp_look.Shown".as_slice(),
+            b"larp_look.Shownx",
+            b"larp_look.Shown999",
+            b"larp_look.Shown64",
+            b"larp_look.Current",
+            b"platform_live.input_icons.Main_Button_37",
+        ] {
+            assert_eq!(shown_number(bad), None, "{}", String::from_utf8_lossy(bad));
+        }
+    }
+
+    #[test]
     fn original_asset_linkage_gets_live_classes_and_stock_fallback_geometry() {
         use super::fixtures::tag;
         use super::{Abc, ICON_CLASS, Style, icon_class, live_classes, with_alternates};
@@ -2091,7 +2232,10 @@ mod tests {
             b"removeChildren",
             b"enterFrame",
             b"larp_look.Current",
+            b"larp_look.Shown30",
             b"larpLook4",
+            b"larpShown",
+            b"stage",
         ] {
             assert!(
                 body.windows(word.len()).any(|s| s == word),
@@ -2172,7 +2316,7 @@ mod tests {
             (PadControl::Down, vec![b'S']),
         ];
 
-        let redrawn = key_caps_with_bound(&original, Some(&bound), &square).unwrap();
+        let redrawn = key_caps_with_bound(&original, Some(&bound), &square, None).unwrap();
         let parsed = Movie::parse(&redrawn).unwrap();
 
         let assert_in_cell = |id: u16, expected_rgba: [u8; 4]| {
@@ -2308,7 +2452,7 @@ mod tests {
             })
         );
 
-        let redrawn = key_caps_with_bound(&original, Some(&bound), &square).unwrap();
+        let redrawn = key_caps_with_bound(&original, Some(&bound), &square, None).unwrap();
         let parsed = Movie::parse(&redrawn).unwrap();
 
         // Icon 11 ([Left=X, Right=M4]): horizontal mixed 3-shape icon.
@@ -2385,7 +2529,7 @@ mod tests {
             (PadControl::Left, vec![b'X']),
             (PadControl::Right, vec![0x05]), // M4 -> vector mouse, must NOT query 'M' or '4'
         ];
-        key_caps_with_bound(&icon_movie(&known_icons()), Some(&bound), &tracking).unwrap();
+        key_caps_with_bound(&icon_movie(&known_icons()), Some(&bound), &tracking, None).unwrap();
         let queried = queried.borrow();
         assert!(queried.contains(&'X'));
         assert!(!queried.contains(&'M'), "should not query 'M' for M4: {queried:?}");
@@ -2413,7 +2557,7 @@ mod tests {
             (PadControl::RightStickRight, Vec::new()),
         ];
 
-        let redrawn = key_caps_with_bound(&icon_movie(&known_icons()), Some(&bound), &counting)
+        let redrawn = key_caps_with_bound(&icon_movie(&known_icons()), Some(&bound), &counting, None)
             .expect("mouse icons render without font glyphs");
         assert_eq!(asked.get(), 0);
         // Mouse buttons (25, 34..=37) plus all 9 explicitly unbound Right Stick
@@ -2452,7 +2596,7 @@ mod tests {
             (PadControl::RightStickRight, Vec::new()),
         ];
 
-        let redrawn = key_caps_with_bound(&original, Some(&bound), &square).unwrap();
+        let redrawn = key_caps_with_bound(&original, Some(&bound), &square, None).unwrap();
         let parsed = Movie::parse(&redrawn).unwrap();
 
         // All 9 directional Right Stick icons (21..=24, 26..=29, 59) are rewritten.
@@ -2496,7 +2640,7 @@ mod tests {
             (PadControl::RightStickLeft, vec![b'J']),
             (PadControl::RightStickRight, vec![b'L']),
         ];
-        let redrawn_custom = key_caps_with_bound(&original, Some(&custom), &square).unwrap();
+        let redrawn_custom = key_caps_with_bound(&original, Some(&custom), &square, None).unwrap();
         let parsed_custom = Movie::parse(&redrawn_custom).unwrap();
         for icon_id in [21u16, 22, 24, 27, 28, 29, 59] {
             let base = 100 * icon_id;
@@ -2518,8 +2662,49 @@ mod tests {
             (PadControl::LeftStickLeft, vec![b'A']),
             (PadControl::LeftStickDown, vec![b'S']),
         ];
-        let redrawn = key_caps_with_bound(&icon_movie(&known_icons()), Some(&bound), &square)
+        let redrawn = key_caps_with_bound(&icon_movie(&known_icons()), Some(&bound), &square, None)
             .unwrap();
         redrawn_only(&redrawn, |id| matches!(id / 100, 12 | 13 | 14 | 18));
+    }
+
+    #[test]
+    fn the_hotwire_key_is_drawn_in_gameplay_only() {
+        use std::cell::RefCell;
+
+        use winmac_formats::gfx::Movie;
+
+        use super::mouse_icons::CASING_BLACK;
+        use super::{WHITE, key_caps_with_bound};
+
+        let bound = vec![
+            (PadControl::LeftStickUp, vec![b'W']),
+            (PadControl::LeftStickDown, vec![b'S']),
+            (PadControl::LeftStickLeft, vec![b'A']),
+            (PadControl::LeftStickRight, vec![b'D']),
+            (PadControl::RightStickUp, Vec::new()),
+            (PadControl::RightStickDown, Vec::new()),
+            (PadControl::RightStickLeft, Vec::new()),
+            (PadControl::RightStickRight, Vec::new()),
+        ];
+        let draw = |spin| {
+            let queried = RefCell::new(Vec::new());
+            let tracking = |ch: char| {
+                queried.borrow_mut().push(ch);
+                square(ch)
+            };
+            let redrawn =
+                key_caps_with_bound(&icon_movie(&known_icons()), Some(&bound), &tracking, spin).unwrap();
+            (queried.into_inner(), redrawn)
+        };
+        // Gameplay: the hotwire's stick icons (17, 26) show its key (V), not the move keys.
+        let (asked, play) = draw(Some(b'V'));
+        assert!(asked.contains(&'V'));
+        let play = Movie::parse(&play).unwrap();
+        assert_eq!(play.shape_look(2600).unwrap().rgba, Some(WHITE), "icon 26 is a key cap");
+        // Menus (the controls page): the stick icons show the move keys and the mouse, not V.
+        let (asked, menu) = draw(None);
+        assert!(!asked.contains(&'V'));
+        let menu = Movie::parse(&menu).unwrap();
+        assert_eq!(menu.shape_look(2600).unwrap().rgba, Some(CASING_BLACK), "icon 26 is a mouse");
     }
 }

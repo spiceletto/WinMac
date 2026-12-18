@@ -20,6 +20,8 @@ use super::{
     A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
     RIGHT_STICK, UP, VIEW, X, Y,
 };
+use winmac_core::pad::PadControl;
+
 use crate::modules::title_controls::Title;
 use crate::settings::options::Control;
 
@@ -65,6 +67,24 @@ fn slot_of(vk: u8) -> Option<usize> {
 }
 
 const DEFAULT_SLOTS: [f32; 8] = [0.0, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 315.0];
+
+/// `WINMAC_PROMPT_INPUT=0`: the left button keeps its old mapping and does not follow the prompt on screen.
+static FOLLOW_PROMPTS: LazyLock<bool> = LazyLock::new(|| {
+    !std::env::var("WINMAC_PROMPT_INPUT").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"))
+});
+
+/// Whether the left button is the fight button (X) and not the trigger, with the X and RT prompts
+/// on screen `prompt_x` and `prompt_rt`. A prompt decides: RT if it is shown, else X if it is shown;
+/// with neither shown, only a player holding no weapon fights.
+fn left_click_fights(unarmed: bool, prompt_x: bool, prompt_rt: bool) -> bool {
+    if prompt_rt {
+        false
+    } else if prompt_x {
+        true
+    } else {
+        unarmed
+    }
+}
 
 fn parse_slots(value: Option<&str>) -> [f32; 8] {
     let mut slots = DEFAULT_SLOTS;
@@ -423,12 +443,28 @@ impl Play {
             look.speed *= option(Control::AimSpeed, "ads_sensitivity").clamp(0.1, 2.0);
         }
         if option(Control::ClickFights, "lmb_melee") != 0.0
-            && title.unarmed
             && !driving
             && !flying
+            && !tab
+            && !held("aim_key")
             && down.contains(&MOUSE_LEFT)
         {
-            out.buttons |= X;
+            // The left button is the trigger (RT) and also the fight button (X). The prompt on screen
+            // says which one the title asks for, and the click does what the prompt shows: RT for a task
+            // such as nailing with no weapon out, X for an X prompt even with a weapon out. With no
+            // prompt up, only a player holding no weapon fights. Sending the fight button and the trigger
+            // together makes the title cut the action short (a held click stops).
+            let prompted = if *FOLLOW_PROMPTS {
+                winmac_game::prompts::shown_controls()
+            } else {
+                Vec::new()
+            };
+            let prompt_x = prompted.contains(&PadControl::X);
+            let prompt_rt = prompted.contains(&PadControl::RightTrigger);
+            if left_click_fights(title.unarmed, prompt_x, prompt_rt) {
+                out.buttons |= X;
+                out.right_trigger = 0.0;
+            }
         }
 
         if flying {
@@ -555,8 +591,9 @@ impl Play {
         }
         // `spin` held (V): the sticks pushed towards each other (left right, right left), whatever seat the player is in,
         // for the hotwire prompt's two gauges, which the keys cannot do at the wheel
-        // (W / S are the triggers there) and the mouse cannot do while it turns the camera.
-        if held("spin") {
+        // (W / S are the triggers there) and the mouse cannot do while it turns the camera. In menus
+        // (the controls page) it does nothing.
+        if title.playing && held("spin") {
             // The hotwire's two gauges fill with the sticks pushed towards each other and held: the left one
             // right, the right one left (`spin_flip` swaps them).
             let x = if map.option("spin_flip") != 0.0 { -1.0 } else { 1.0 };
@@ -610,6 +647,10 @@ mod tests {
         // V no longer changes the view; M does.
         assert_eq!(poll(&[b'V'], FOOT).0.buttons & VIEW, 0);
         assert_eq!(poll(&[b'M'], FOOT).0.buttons & VIEW, VIEW);
+        // In a menu (the controls page) V does nothing: the sticks stay at rest.
+        let menu = Title { playing: false, ..FOOT };
+        let (pad, _) = poll(&[b'V'], menu);
+        assert_eq!((pad.left_x, pad.left_y, pad.right_x, pad.right_y), (0.0, 0.0, 0.0, 0.0));
     }
 
     #[test]
@@ -666,12 +707,22 @@ mod tests {
     }
 
     #[test]
-    fn in_the_pilots_seat_the_keypad_flies_and_opens_no_wheel() {
-        let (pad, _) = poll(&[b'W', 0x68, 0x64], PILOT);
+    fn in_the_pilots_seat_the_keys_fly_and_open_no_wheel() {
+        // W / S pitch down / up, A / D roll left / right, Q / E rudder, Shift / Ctrl throttle.
+        let (pad, _) = poll(&[b'S', 0xA0, 0x64], PILOT);
         assert_eq!(
             (pad.right_trigger, pad.left_x, pad.left_y, pad.buttons),
-            (1.0, -1.0, 1.0, 0)
+            (1.0, -1.0, -1.0, 0)
         );
+        let (pad, _) = poll(&[b'W', b'D', b'E'], PILOT);
+        assert_eq!((pad.left_x, pad.left_y), (1.0, 1.0));
+        assert_eq!(pad.buttons & (X | B), B);
+        // Held: S keeps the stick up.
+        let mut play = Play::default();
+        for t in [0, 16_000] {
+            let (pad, _) = play.apply(PadState::default(), &[b'S'], PILOT, (0.0, 0.0), t);
+            assert_eq!((pad.left_y, pad.right_trigger), (-1.0, 0.0));
+        }
     }
 
     #[test]
@@ -827,8 +878,81 @@ mod tests {
     #[test]
     fn left_click_fights_only_with_no_weapon_out() {
         let unarmed = Title { unarmed: true, ..FOOT };
-        assert_eq!(poll(&[MOUSE_LEFT], unarmed).0.buttons & X, X);
-        assert_eq!(poll(&[MOUSE_LEFT], FOOT).0.buttons & X, 0);
+        let (pad, _) = poll(&[MOUSE_LEFT], unarmed);
+        assert_eq!(pad.buttons & X, X);
+        assert_eq!(pad.right_trigger, 0.0);
+        let (pad, _) = poll(&[MOUSE_LEFT], FOOT);
+        assert_eq!(pad.buttons & X, 0);
+        assert_eq!(pad.right_trigger, 1.0);
+        // Held, the fight button stays down.
+        let mut play = Play::default();
+        for t in [0, 16_000] {
+            let (pad, _) = play.apply(PadState::default(), &[MOUSE_LEFT], unarmed, (0.0, 0.0), t);
+            assert_eq!((pad.buttons & X, pad.right_trigger), (X, 0.0));
+        }
+        // With Tab held (weapon wheel), the left click stays the trigger and not a fight.
+        let (pad, _) = poll(&[0x09, MOUSE_LEFT], unarmed);
+        assert_eq!(pad.buttons & X, 0);
+        assert_eq!(pad.right_trigger, 1.0);
+        // With the aim button held (right button or Z), it stays the trigger too: LT and RT are held together,
+        // as the push prompt asks.
+        for aim in [MOUSE_RIGHT, b'Z'] {
+            let (pad, _) = poll(&[aim, MOUSE_LEFT], unarmed);
+            assert_eq!(pad.buttons & X, 0);
+            assert_eq!((pad.left_trigger, pad.right_trigger), (1.0, 1.0));
+        }
+    }
+
+    #[test]
+    fn the_left_click_follows_the_prompt_on_screen() {
+        // A prompt for RT (nailing, with no weapon out) keeps the trigger.
+        assert!(!left_click_fights(true, false, true));
+        assert!(!left_click_fights(false, false, true));
+        // A prompt for X is the fight button, with a weapon out too.
+        assert!(left_click_fights(false, true, false));
+        assert!(left_click_fights(true, true, false));
+        // With both shown RT wins; with neither, only a player with no weapon out fights.
+        assert!(!left_click_fights(true, true, true));
+        assert!(left_click_fights(true, false, false));
+        assert!(!left_click_fights(false, false, false));
+    }
+
+    #[test]
+    fn holding_aim_then_left_click_keeps_both_triggers() {
+        let unarmed = Title { unarmed: true, ..FOOT };
+        // Aim held first, then the left button: both triggers, no fight button.
+        let mut play = Play::default();
+        let (pad, _) = play.apply(PadState::default(), &[MOUSE_RIGHT], unarmed, (0.0, 0.0), 0);
+        assert_eq!(
+            (pad.buttons & X, pad.left_trigger, pad.right_trigger),
+            (0, 1.0, 0.0)
+        );
+        let (pad, _) = play.apply(
+            PadState::default(),
+            &[MOUSE_RIGHT, MOUSE_LEFT],
+            unarmed,
+            (0.0, 0.0),
+            16_000,
+        );
+        assert_eq!(
+            (pad.buttons & X, pad.left_trigger, pad.right_trigger),
+            (0, 1.0, 1.0)
+        );
+        // The left button first, then aim: the first poll is the fight click, the next has both triggers.
+        let mut play = Play::default();
+        let (pad, _) = play.apply(PadState::default(), &[MOUSE_LEFT], unarmed, (0.0, 0.0), 0);
+        assert_eq!((pad.buttons & X, pad.right_trigger), (X, 0.0));
+        let (pad, _) = play.apply(
+            PadState::default(),
+            &[MOUSE_LEFT, MOUSE_RIGHT],
+            unarmed,
+            (0.0, 0.0),
+            16_000,
+        );
+        assert_eq!(
+            (pad.buttons & X, pad.left_trigger, pad.right_trigger),
+            (0, 1.0, 1.0)
+        );
     }
 
     #[test]

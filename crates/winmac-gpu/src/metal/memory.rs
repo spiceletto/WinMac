@@ -42,14 +42,43 @@ pub(crate) struct Wrap {
     pub(crate) touched: AtomicBool,
     /// mac (`WINMAC_METAL_LAZY_RESIDENCY`): true while this wrap's buffer
     /// is not resident: a step of a large commit that nothing has used yet.
+    /// A lazy step with no Metal buffer yet has `handle == 0` (a placeholder).
     pub(crate) lazy: AtomicBool,
+    /// Who asked for the wrap (`wrap_range`'s caller index), kept on a lazy
+    /// placeholder so materialization can count it under that caller.
+    pub(crate) who: usize,
 }
 
 impl Wrap {
+    /// A lazy step with no Metal buffer yet.
+    fn new_placeholder(len: usize, who: usize) -> Wrap {
+        Wrap {
+            len,
+            handle: 0,
+            base_offset: 0,
+            gpu: 0,
+            id: None,
+            wrap_id: 0,
+            owned: true,
+            touched: AtomicBool::new(false),
+            lazy: AtomicBool::new(true),
+            who,
+        }
+    }
+
+    /// True while this is a lazy step with no Metal buffer yet.
+    fn placeholder(&self) -> bool {
+        self.handle == 0
+    }
+
     /// This wrap is handed to GPU work: it counts as touched, and a buffer
     /// that was left out of the residency set is resident when this
     /// returns.
     fn used(&self) {
+        if self.placeholder() {
+            // Callers materialize a lazy step before handing it out.
+            return;
+        }
         if !self.touched.load(Ordering::Relaxed) {
             self.touched.store(true, Ordering::Release);
         }
@@ -77,13 +106,13 @@ impl Wrap {
 }
 
 /// mac: `WINMAC_METAL_LAZY_RESIDENCY=1` (off unless set): a commit of the
-/// title's of [`LAZY_MIN`] bytes or more is wrapped as steps of [`LAZY_STEP`]
-/// bytes, each a buffer of its own that is not resident until something
-/// hands it to GPU work: a lookup here ([`Wrap::used`]) or a page of it
-/// named in the page tables (`super::pages`), the only ways a shader
-/// reaches title memory. A page the title committed and never wrote is not
-/// wired then, so it does not exist. Late in the scripted scene 1.65 of the
-/// 2.97 GiB of such commits had never been written
+/// title's of [`LAZY_MIN`] bytes or more is tracked as steps of [`LAZY_STEP`]
+/// bytes, each only a placeholder (no Metal buffer, no device memory) until
+/// something hands it to GPU work: a lookup here ([`materialize_range`]) or
+/// a page of it named in the page tables (`super::pages`), the only ways a
+/// shader reaches title memory. A page the title committed and never wrote
+/// is not wired then, so it does not exist. Late in the scripted scene 1.65
+/// of the 2.97 GiB of such commits had never been written
 /// (`WINMAC_METAL_ZERO_SCAN`).
 pub(crate) fn lazy_residency() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -193,7 +222,11 @@ pub(crate) fn lazy_sections() -> [u64; 4] {
     n
 }
 
-const LAZY_STEP: usize = 32 << 20;
+// 8 MiB steps, not 32: one 32 MiB step at 0x15c600000 (a third of a 96 MiB
+// title commit) was refused by newBufferWithBytesNoCopy in every lazy run.
+// Smaller steps keep a refused range small and let the used views around it
+// materialize on their own.
+const LAZY_STEP: usize = 8 << 20;
 const LAZY_MIN: usize = 64 << 20;
 /// Steps wrapped without residency (count), those made resident since
 /// (count, bytes), and the bytes of all steps.
@@ -260,7 +293,7 @@ pub(crate) struct Place {
 fn find(map: &BTreeMap<usize, Wrap>, va: usize) -> Option<Place> {
     let (&start, w) = map.range(..=va).next_back()?;
     let offset = va - start;
-    (offset < w.len).then(|| {
+    (offset < w.len && !w.placeholder()).then(|| {
         w.used();
         Place {
             handle: w.handle,
@@ -272,6 +305,176 @@ fn find(map: &BTreeMap<usize, Wrap>, va: usize) -> Option<Place> {
             wrap_id: w.wrap_id,
         }
     })
+}
+
+/// Materializes every lazy placeholder overlapping `[start, end)`. A lookup
+/// calls this before it reads the wrap map, so no GPU work reaches a step
+/// that has no buffer yet.
+pub(crate) fn materialize_range(start: u64, end: u64) {
+    if start >= end || super::metal().is_none() {
+        return;
+    }
+    let s = start as usize;
+    let e = end.min(usize::MAX as u64) as usize;
+    let starts: Vec<usize> = {
+        let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+        let mut starts = Vec::new();
+        for (&at, w) in map.range(..e).rev() {
+            if at.saturating_add(w.len) <= s {
+                break;
+            }
+            if w.placeholder() {
+                starts.push(at);
+            }
+        }
+        starts
+    };
+    for at in starts.into_iter().rev() {
+        materialize_step(at);
+    }
+}
+
+/// Host page size (4 KiB under Rosetta), the smallest piece a lazy step may
+/// be split into: `newBufferWithBytesNoCopy` needs page-aligned ends.
+fn host_page() -> usize {
+    static PAGE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PAGE.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+            let mut info: SYSTEM_INFO = unsafe { std::mem::zeroed() };
+            unsafe { GetSystemInfo(&mut info) };
+            (info.dwPageSize as usize).max(1)
+        }
+        #[cfg(not(windows))]
+        {
+            4096
+        }
+    })
+}
+
+/// Where a refused placeholder of `len` bytes at `at` splits in two: the
+/// middle rounded down to a page boundary, so both halves stay aligned and
+/// hold at least one page.
+fn split_point(at: usize, len: usize, page: usize) -> Option<usize> {
+    let page = page.max(1);
+    let half = (len / 2) / page * page;
+    (half >= page && half < len).then_some(at + half)
+}
+
+/// A terminal refusal, for the once-per-run warning: the address, length,
+/// wraps overlapping it and its Windows regions.
+type Refusal = (usize, usize, Vec<(usize, usize, u64)>, Vec<(usize, u32, u32, usize)>);
+
+/// Gives the lazy placeholder at `at` its Metal buffer on first use. No
+/// `BUILDING` lock is taken: a caller may already hold it shared while it
+/// builds a heap slot, and the wraps' lock keeps the placeholder in place.
+/// Returns true if this call made the buffer.
+fn materialize_step(at: usize) -> bool {
+    let Some(m) = super::metal() else { return false };
+    let mut arrived = Vec::new();
+    let mut failure: Option<Refusal> = None;
+    let made = {
+        let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+        materialize_at(&mut map, m, at, &mut arrived, &mut failure)
+    };
+    for (start, len) in arrived {
+        crate::descriptor::metal::wraps_arrived(start as u64, len as u64);
+    }
+    if let Some((at, len, overlaps, regions)) = failure {
+        if REFUSED.fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::warn!(at = format_args!("{at:#x}"), len, ?overlaps, ?regions, "metal: title memory could not be wrapped");
+        }
+    }
+    made
+}
+
+/// [`materialize_step`] under the wraps' lock. A committed range Metal
+/// refuses is split at page boundaries and its halves retried: Metal refuses
+/// a no-copy wrap over a range that spans two VM map entries (Wine splits a
+/// large commit's map as more of it commits or is watched), so one refused
+/// step otherwise left its whole 8 MiB reading nothing. A not-committed range
+/// is kept pending, as before.
+fn materialize_at(
+    map: &mut BTreeMap<usize, Wrap>,
+    m: &super::Metal,
+    at: usize,
+    arrived: &mut Vec<(usize, usize)>,
+    failure: &mut Option<Refusal>,
+) -> bool {
+    let Some(w) = map.get(&at) else { return false };
+    if !w.placeholder() {
+        return false;
+    }
+    let len = w.len;
+    let who = w.who.min(4);
+    match wrap_attempt(m, at, len, false) {
+        WrapTry::Made(made) => {
+            let adj_touched = map.range(..at).next_back().is_some_and(|(&s, prev)| s + prev.len == at && prev.touched.load(Ordering::Acquire))
+                || map.get(&at.saturating_add(len)).is_some_and(|next| next.touched.load(Ordering::Acquire));
+            let id = super::pages::added(at as u64, len as u64, made.gpu, None);
+            let w = map.get_mut(&at).expect("placeholder stays in WRAPS under the write lock");
+            w.handle = made.handle;
+            w.base_offset = 0;
+            w.gpu = made.gpu;
+            w.id = id;
+            w.wrap_id = next_wrap_id();
+            w.owned = true;
+            w.lazy.store(false, Ordering::Release);
+            LAZY[1].fetch_add(1, Ordering::Relaxed);
+            LAZY[2].fetch_add(len as u64, Ordering::Relaxed);
+            WRAPPED.fetch_add(len as u64, Ordering::Relaxed);
+            WRAP_EPOCH.fetch_add(1, Ordering::Release);
+            if adj_touched {
+                MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
+            }
+            WRAPS_MADE[who][0].fetch_add(1, Ordering::Relaxed);
+            WRAPS_MADE[who][1].fetch_add(len as u64, Ordering::Relaxed);
+            arrived.push((at, len));
+            return true;
+        }
+        WrapTry::Refused => {
+            if let Some(mid) = split_point(at, len, host_page()) {
+                let parent = map.remove(&at).expect("placeholder stays in WRAPS under the write lock");
+                // One placeholder became two: total bytes stay the same.
+                LAZY[0].fetch_add(1, Ordering::Relaxed);
+                map.insert(at, Wrap::new_placeholder(mid - at, parent.who));
+                map.insert(mid, Wrap::new_placeholder(at + len - mid, parent.who));
+                let left = materialize_at(map, m, at, arrived, failure);
+                let right = materialize_at(map, m, mid, arrived, failure);
+                return left || right;
+            }
+        }
+        // Keep the placeholder pending: the title may still use this step
+        // once its pages are committed again.
+        WrapTry::Uncommitted => {}
+    }
+    // Keep the placeholder pending: the title may still use this step once
+    // its pages are committed again. Dropping it made later views miss the
+    // wrap for the whole run (one boot step at 0x15c600000 did). It is
+    // removed normally on unmap.
+    if failure.is_none() {
+        let overlaps: Vec<(usize, usize, u64)> = map
+            .range(..at.saturating_add(len))
+            .filter(|&(&s, w)| s < at.saturating_add(len) && s.saturating_add(w.len) > at)
+            .map(|(&s, w)| (s, w.len, w.handle))
+            .collect();
+        let mut regions = Vec::new();
+        {
+            use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+            let mut here = at;
+            while here < at.saturating_add(len) {
+                let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+                if unsafe { VirtualQuery(here as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+                    break;
+                }
+                regions.push((here, info.State, info.Protect, info.RegionSize));
+                here = ((info.BaseAddress as usize) + info.RegionSize).max(here + 1);
+            }
+        }
+        *failure = Some((at, len, overlaps, regions));
+    }
+    false
 }
 
 /// Where title address `va` (`len` bytes from it) is now, for a recorded
@@ -323,6 +526,7 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
     // hand-out runs from one step into the next: each step is a buffer of its own, and a window over two is a
     // third buffer of 64 MiB over both.
     let (lo_limit, hi_limit) = crate::pager::within_step(va_u, lo_limit, hi_limit);
+    materialize_range(lo_limit as u64, hi_limit as u64);
     let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
     let (&first, w) = match map.range(..=va_u).next_back() {
         Some((s, w)) if va_u - *s < w.len => (s, w),
@@ -441,6 +645,9 @@ fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_
         run_start = prev_start;
     }
     let first_wrap = map.get(&run_start)?;
+    if first_wrap.placeholder() {
+        return None;
+    }
     first_wrap.used();
     let (first_handle, first_base, first_gpu) = (first_wrap.handle, first_wrap.base_offset, first_wrap.gpu);
     let mut same_section = true;
@@ -448,6 +655,9 @@ fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_
     let mut cur = run_start + first_wrap.len;
     while cur < run_end {
         let Some(next) = map.get(&cur) else { break };
+        if next.placeholder() {
+            return None;
+        }
         next.used();
         if next.handle != first_handle || next.base_offset != next_base {
             same_section = false;
@@ -471,6 +681,7 @@ fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_
                 owned: false,
                 touched: AtomicBool::new(true),
                 lazy: AtomicBool::new(false),
+                who: 3,
             },
             None,
         )
@@ -491,6 +702,7 @@ fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_
                 owned: true,
                 touched: AtomicBool::new(true),
                 lazy: AtomicBool::new(false),
+                who: 3,
             },
             Some((m, made.handle)),
         )
@@ -728,6 +940,7 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
         collect(hit.handle);
         return Some((hit, true));
     }
+    materialize_range(va, va.saturating_add(len.max(1)));
     let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
     let place = find(&map, va as usize);
     let mut is_single = true;
@@ -807,6 +1020,9 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
     }
     // The run: wraps each starting where the last ended, up to `end`.
     let (&first, w) = map.range(..=va).next_back()?;
+    if w.placeholder() {
+        return None;
+    }
     w.used();
     let first_handle = w.handle;
     let first_base = w.base_offset;
@@ -817,6 +1033,9 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
     while run_end < end {
         match map.get(&run_end) {
             Some(next) => {
+                if next.placeholder() {
+                    return None;
+                }
                 next.used();
                 if next.handle != first_handle || next.base_offset != next_base {
                     same_section = false;
@@ -844,6 +1063,7 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
                 owned: false,
                 touched: AtomicBool::new(true),
                 lazy: AtomicBool::new(false),
+                who: 3,
             },
             None,
         )
@@ -864,6 +1084,7 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
                 owned: true,
                 touched: AtomicBool::new(true),
                 lazy: AtomicBool::new(false),
+                who: 3,
             },
             Some((m, made.handle)),
         )
@@ -985,6 +1206,7 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
                 owned: false,
                 touched: AtomicBool::new(false),
                 lazy: AtomicBool::new(lazy),
+                who: 4,
             },
         );
         WRAPPED.fetch_add(len as u64, Ordering::Relaxed);
@@ -1034,8 +1256,8 @@ pub(crate) fn wrap(at: usize, len: usize) {
     } else {
         3
     };
-    // mac: a large commit of the title's as steps that are resident once
-    // used (`lazy_residency`).
+    // mac: a large commit of the title's as steps with no buffer until used
+    // (`lazy_residency`).
     if who == 0 && len >= LAZY_MIN && lazy_residency() {
         SPLIT.lock().unwrap_or_else(|e| e.into_inner()).insert(at, len);
         for from in (at..at + len).step_by(LAZY_STEP) {
@@ -1047,17 +1269,22 @@ pub(crate) fn wrap(at: usize, len: usize) {
 }
 
 /// mac (`WINMAC_PAGER_ARENA`, `crate::pager`): a step of the pager's arena,
-/// committed just now, wrapped; with `lazy` as a step of a large commit is:
-/// not resident until used, where `WINMAC_METAL_LAZY_RESIDENCY` is on.
+/// committed just now, tracked; with `lazy` its wrap is a placeholder with no
+/// Metal buffer until used, where `WINMAC_METAL_LAZY_RESIDENCY` is on.
 pub(crate) fn wrap_step(at: usize, len: usize, lazy: bool) {
     let Some(m) = super::metal() else { return };
     wrap_range(m, at, len, 0, lazy && lazy_residency());
 }
 
 /// mac (`crate::pager`): whether the wrap that starts at `at` is one, and
-/// its buffer still not resident (nothing has handed it to GPU work).
+/// its buffer still not made (a placeholder, or a deferred buffer not yet
+/// handed to GPU work).
 pub(crate) fn step_waits(at: usize) -> bool {
-    WRAPS.read().unwrap_or_else(|e| e.into_inner()).get(&at).is_some_and(|w| w.lazy.load(Ordering::Acquire))
+    WRAPS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&at)
+        .is_some_and(|w| w.placeholder() || w.lazy.load(Ordering::Acquire))
 }
 
 /// [`wrap`]'s one range; `lazy`: its buffer is not resident until used.
@@ -1084,48 +1311,61 @@ fn wrap_range(m: &super::Metal, at: usize, len: usize, who: usize, lazy: bool) {
             finish_removed(removed);
             continue;
         }
-        let wrapped = match wrap_writable(m, at, len, lazy) {
-            Some(w) => {
-                let adj_touched = map.range(..at).next_back().is_some_and(|(&s, prev)| s + prev.len == at && prev.touched.load(Ordering::Acquire))
-                    || map.get(&at.saturating_add(len)).is_some_and(|next| next.touched.load(Ordering::Acquire));
-                if lazy {
-                    LAZY[0].fetch_add(1, Ordering::Relaxed);
-                    LAZY[3].fetch_add(len as u64, Ordering::Relaxed);
+        let mut arrived = false;
+        let mut materialize_now = false;
+        if lazy {
+            // A lazy step is only a placeholder until first use: no Metal
+            // buffer exists, so it counts for no device memory yet.
+            LAZY[0].fetch_add(1, Ordering::Relaxed);
+            LAZY[3].fetch_add(len as u64, Ordering::Relaxed);
+            map.insert(at, Wrap::new_placeholder(len, who));
+            // A page some title buffer or window already names could be
+            // reached at a computed address before a lookup translates it.
+            materialize_now = super::pages::any_covered(at as u64, len as u64);
+        } else {
+            let wrapped = match wrap_writable(m, at, len, false) {
+                Some(w) => {
+                    let adj_touched = map.range(..at).next_back().is_some_and(|(&s, prev)| s + prev.len == at && prev.touched.load(Ordering::Acquire))
+                        || map.get(&at.saturating_add(len)).is_some_and(|next| next.touched.load(Ordering::Acquire));
+                    let id = super::pages::added(at as u64, len as u64, w.gpu, None);
+                    map.insert(
+                        at,
+                        Wrap {
+                            len,
+                            handle: w.handle,
+                            base_offset: 0,
+                            gpu: w.gpu,
+                            id,
+                            wrap_id: next_wrap_id(),
+                            owned: true,
+                            touched: AtomicBool::new(false),
+                            lazy: AtomicBool::new(false),
+                            who,
+                        },
+                    );
+                    WRAPPED.fetch_add(len as u64, Ordering::Relaxed);
+                    WRAP_EPOCH.fetch_add(1, Ordering::Release);
+                    if adj_touched {
+                        MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
+                    }
+                    WRAPS_MADE[who.min(4)][0].fetch_add(1, Ordering::Relaxed);
+                    WRAPS_MADE[who.min(4)][1].fetch_add(len as u64, Ordering::Relaxed);
+                    true
                 }
-                let id = super::pages::added(at as u64, len as u64, w.gpu, lazy.then_some(w.handle));
-                map.insert(
-                    at,
-                    Wrap {
-                        len,
-                        handle: w.handle,
-                        base_offset: 0,
-                        gpu: w.gpu,
-                        id,
-                        wrap_id: next_wrap_id(),
-                        owned: true,
-                        touched: AtomicBool::new(false),
-                        lazy: AtomicBool::new(lazy),
-                    },
-                );
-                WRAPPED.fetch_add(len as u64, Ordering::Relaxed);
-                WRAP_EPOCH.fetch_add(1, Ordering::Release);
-                if adj_touched {
-                    MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
+                None => {
+                    if REFUSED.fetch_add(1, Ordering::Relaxed) == 0 {
+                        tracing::warn!(at = format_args!("{at:#x}"), len, "metal: title memory could not be wrapped");
+                    }
+                    false
                 }
-                WRAPS_MADE[who][0].fetch_add(1, Ordering::Relaxed);
-                WRAPS_MADE[who][1].fetch_add(len as u64, Ordering::Relaxed);
-                true
-            }
-            None => {
-                if REFUSED.fetch_add(1, Ordering::Relaxed) == 0 {
-                    tracing::warn!(at = format_args!("{at:#x}"), len, "metal: title memory could not be wrapped");
-                }
-                false
-            }
-        };
+            };
+            arrived = wrapped;
+        }
         drop(map);
         drop(_building);
-        if wrapped {
+        if materialize_now {
+            materialize_step(at);
+        } else if arrived {
             crate::descriptor::metal::wraps_arrived(at as u64, len as u64);
         }
         return;
@@ -1140,31 +1380,58 @@ fn wrap_range(m: &super::Metal, at: usize, len: usize, who: usize, lazy: bool) {
 /// through the wrap, which the title may map elsewhere next for its own
 /// data. So everything submitted runs first. On the D3D12 path such writes
 /// land in copies of title memory instead.
+/// What a wrap attempt of title memory gave: a Metal wrap, memory that is not
+/// all committed, or a range Metal refused.
+enum WrapTry {
+    Made(super::Wrapped),
+    Uncommitted,
+    Refused,
+}
+
 /// Wraps `[at, at + len)` of title memory for the GPU with every page
 /// temporarily writable so Metal maps the pages read-write in the GPU MMU
-/// even when the write watch currently guards them read-only.
+/// even when the write watch currently guards them read-only. Returns None
+/// for memory that is not all committed or that Metal refused.
 fn wrap_writable(m: &super::Metal, at: usize, len: usize, lazy: bool) -> Option<super::Wrapped> {
+    match wrap_attempt(m, at, len, lazy) {
+        WrapTry::Made(w) => Some(w),
+        WrapTry::Uncommitted | WrapTry::Refused => None,
+    }
+}
+
+fn wrap_attempt(m: &super::Metal, at: usize, len: usize, lazy: bool) -> WrapTry {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualProtect, VirtualQuery,
     };
     let end = at.saturating_add(len);
-    let mut changed = Vec::new();
+    // A lazy step may reach here after the title unmapped or decommitted
+    // part of it: `newBufferWithBytesNoCopy` then refuses the whole range.
+    // Do not call the bridge for memory that is not all committed; keep the
+    // placeholder pending instead. One query pass checks that and remembers
+    // the protections to give back.
+    let mut regions = Vec::new();
     let mut here = at;
     while here < end {
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a query of our own address space.
-        if unsafe { VirtualQuery(here as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
-            break;
+        if unsafe { VirtualQuery(here as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0
+            || info.State != MEM_COMMIT
+        {
+            return WrapTry::Uncommitted;
         }
         let region_end = (info.BaseAddress as usize + info.RegionSize).min(end);
-        if info.State == MEM_COMMIT && info.Protect != PAGE_READWRITE && info.Protect != PAGE_EXECUTE_READWRITE {
+        regions.push((here, region_end, info.Protect));
+        here = region_end.max(here + 1);
+    }
+    let mut changed = Vec::new();
+    for (from, to, protect) in regions {
+        if protect != PAGE_READWRITE && protect != PAGE_EXECUTE_READWRITE {
             let mut old = 0;
             // SAFETY: committed title memory, given its protection back below.
-            if unsafe { VirtualProtect(here as *const _, region_end - here, PAGE_READWRITE, &mut old) } != 0 {
-                changed.push((here, region_end - here, old));
+            if unsafe { VirtualProtect(from as *const _, to - from, PAGE_READWRITE, &mut old) } != 0 {
+                changed.push((from, to - from, old));
             }
         }
-        here = region_end.max(here + 1);
     }
     let made = if lazy { m.wrap_deferred(at as *const u8, len) } else { m.wrap(at as *const u8, len) };
     for (from, bytes, old) in changed {
@@ -1175,7 +1442,10 @@ fn wrap_writable(m: &super::Metal, at: usize, len: usize, lazy: bool) -> Option<
         // did not fault into `watch`; mark trackers over the range dirty.
         crate::watch::notify_written(from, bytes);
     }
-    made
+    match made {
+        Some(w) => WrapTry::Made(w),
+        None => WrapTry::Refused,
+    }
 }
 
 /// Taken shared while a heap slot is built from title memory (the wrap
@@ -1745,6 +2015,7 @@ fn remove_ranges_in(map: &mut BTreeMap<usize, Wrap>, ranges: &[(usize, usize)]) 
         for start in overlapping {
             if let Some(w) = map.remove(&start) {
                 removed.any_unmapped = true;
+                                let placeholder = w.placeholder();
                 let mut exposed = false;
                 if let Some(id) = w.id {
                     let left = &*map;
@@ -1755,17 +2026,18 @@ fn remove_ranges_in(map: &mut BTreeMap<usize, Wrap>, ranges: &[(usize, usize)]) 
                     }
                     exposed = was_exposed;
                 }
-                let views = crate::descriptor::metal::wrap_gone(w.wrap_id);
+                let views = if placeholder { Vec::new() } else { crate::descriptor::metal::wrap_gone(w.wrap_id) };
                 let touched = w.touched.load(Ordering::Acquire);
-                if touched || exposed || !views.is_empty() {
+                if !placeholder && (touched || exposed || !views.is_empty()) {
                     removed.needs_wait = true;
                 }
                 removed.views.extend(views);
-                let w_len = w.len;
-                if w.owned {
-                    removed.wraps.push(w);
+                if !placeholder {
+                    WRAPPED.fetch_sub(w.len as u64, Ordering::Relaxed);
+                    if w.owned {
+                        removed.wraps.push(w);
+                    }
                 }
-                WRAPPED.fetch_sub(w_len as u64, Ordering::Relaxed);
             }
         }
     }
@@ -1806,6 +2078,9 @@ pub(crate) fn held() -> (usize, usize, usize) {
 pub(crate) fn wrapped_by_kind() -> [(usize, usize); 4] {
     let mut kinds = [(0, 0); 4];
     for w in WRAPS.read().unwrap_or_else(|e| e.into_inner()).values() {
+        if w.placeholder() {
+            continue;
+        }
         let kind = usize::from(!w.owned);
         kinds[kind] = (kinds[kind].0 + 1, kinds[kind].1 + w.len);
     }
@@ -1818,7 +2093,13 @@ pub(crate) fn wrapped_by_kind() -> [(usize, usize); 4] {
 
 /// mac: the title memory wrapped as buffers of their own, (address, bytes).
 pub(crate) fn own_ranges() -> Vec<(usize, usize)> {
-    WRAPS.read().unwrap_or_else(|e| e.into_inner()).iter().filter(|(_, w)| w.owned).map(|(&at, w)| (at, w.len)).collect()
+    WRAPS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|(_, w)| w.owned && !w.placeholder())
+        .map(|(&at, w)| (at, w.len))
+        .collect()
 }
 
 /// mac, diagnostics (`WINMAC_METAL_ZERO_SCAN=1`, off unless set): once, late
@@ -1900,7 +2181,7 @@ pub(crate) fn zero_scan(frame: u64) {
 }
 
 pub(crate) fn counts() -> (u64, usize, u64, u64, u64) {
-    let wraps = WRAPS.read().unwrap_or_else(|e| e.into_inner()).len();
+    let wraps = WRAPS.read().unwrap_or_else(|e| e.into_inner()).values().filter(|w| !w.placeholder()).count();
     (
         WRAPPED.load(Ordering::Relaxed),
         wraps,
@@ -1930,6 +2211,7 @@ mod tests {
                         owned: true,
                         touched: AtomicBool::new(false),
                         lazy: AtomicBool::new(false),
+                        who: 0,
                     },
                 )
             })
@@ -1970,6 +2252,29 @@ mod tests {
         assert_eq!(find(&m, 0x5_0000).map(|p| p.gpu), Some(0x7000_0000));
         assert_eq!(find(&m, 0x3_0000), None, "past the first wrap's end");
         assert_eq!(find(&m, 0x8000), None, "before every wrap");
+    }
+
+    #[test]
+    fn a_lazy_placeholder_is_not_handed_out_and_needs_no_wait() {
+        let mut m = BTreeMap::new();
+        m.insert(0x1_0000, Wrap::new_placeholder(0x2_0000, 0));
+        assert!(find(&m, 0x1_8000).is_none(), "a placeholder has no buffer to hand out");
+        let removed = remove_ranges_in(&mut m, &[(0x1_0000, 0x2_0000)]);
+        assert!(!removed.needs_wait, "a placeholder has no GPU work to wait for");
+        assert!(removed.wraps.is_empty());
+        assert!(removed.ids.is_empty());
+        assert!(removed.views.is_empty());
+        assert!(m.is_empty());
+    }
+
+    #[test]
+    fn a_refused_placeholder_splits_at_a_page_boundary() {
+        assert_eq!(split_point(0x15be0_0000, 8 << 20, 0x1000), Some(0x15c20_0000));
+        assert_eq!(split_point(0x1000, 0x2000, 0x1000), Some(0x2000));
+        assert_eq!(split_point(0x1000, 0x3000, 0x1000), Some(0x2000), "rounded down to a page");
+        assert_eq!(split_point(0x1000, 0x1800, 0x1000), None, "less than two pages is not split");
+        assert_eq!(split_point(0x1000, 0x1000, 0x1000), None, "one page is not split");
+        assert_eq!(split_point(0x1000, 0x800, 0x1000), None, "less than a page is not split");
     }
 
     #[test]

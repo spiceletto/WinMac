@@ -778,6 +778,10 @@ unsafe extern "system" fn class_lookup(vm: usize, domain: usize, out: *mut u32, 
     let asked = (!out.is_null() && !name.is_null() && len > 0 && len <= 256)
         // SAFETY: the caller's string data, `len` bytes long, alive for the call.
         .then(|| unsafe { std::slice::from_raw_parts(name, len as usize) });
+    // A live icon on the stage says so every frame: the input follows the prompts the player can see.
+    if let Some(number) = asked.and_then(super::shown_number) {
+        super::mark_shown(number);
+    }
     if let Some(alternate) = asked.and_then(redirected) {
         // SAFETY: the title's arguments, with a name of ours that lives as
         // long as the process.

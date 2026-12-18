@@ -75,8 +75,11 @@ fn prompt_keys(bindings: &bind::Bindings, menu: bool) -> PromptKeys {
         (C::LeftStickRight, &["move_right"]),
     ];
     let mut keys: Vec<(C, Vec<u8>)> = actions.into_iter().map(|(control, names)| (control, of(names))).collect();
-    // The left button presses X unarmed (`lmb_melee`): X's prompts (smash, jump, climb) show the mouse.
-    if bindings.option("lmb_melee") != 0.0
+    // The left button presses X unarmed (`lmb_melee`): gameplay X prompts (smash, jump, climb) show
+    // the mouse. Menus keep the key that always sends X (B), so the controls page shows one key per
+    // action and the left button stays the trigger there.
+    if !menu
+        && bindings.option("lmb_melee") != 0.0
         && let Some((_, x)) = keys.iter_mut().find(|(control, _)| *control == C::X)
     {
         x.insert(0, 0x01);
@@ -98,6 +101,21 @@ fn menu_prompts_prefer_confirm_and_fall_back_to_gameplay() {
     assert_eq!(first("", true), 0x0D);
     assert_eq!(first("confirm = K", true), b'K');
     assert_eq!(first("confirm = none\nsprint = J", true), b'J');
+}
+
+#[test]
+fn the_left_button_shows_on_gameplay_x_prompts_only() {
+    use winmac_core::pad::PadControl;
+    let x_keys = |menu| {
+        prompt_keys(&bind::Bindings::parse("lmb_melee = 1"), menu)
+            .into_iter()
+            .find(|(button, _)| *button == PadControl::X)
+            .unwrap()
+            .1
+    };
+    assert_eq!(x_keys(false).first(), Some(&0x01));
+    assert!(!x_keys(true).contains(&0x01));
+    assert_eq!(x_keys(true).first(), Some(&b'B'));
 }
 
 /// Start on the front end. The icon callback only reads the latest input poll.

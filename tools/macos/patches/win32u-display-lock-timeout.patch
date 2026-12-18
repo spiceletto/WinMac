@@ -1,0 +1,120 @@
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -323,14 +323,28 @@
+         assert( 0 );
+     }
+ }
++
++/* The display device init mutex is held only for registry reads and writes, so a
++ * wait this long means its owner is stuck. A deadlock between the display lock and
++ * a window's message loop has been seen in the title: give up and keep the cached
++ * display devices instead of freezing. */
++#define DISPLAY_INIT_TIMEOUT_MS 1000
++/* After a timeout, try the mutex without waiting for this long, so a stuck owner
++ * does not stall every display query. */
++#define DISPLAY_INIT_BACKOFF_MS 5000
+ 
+ static HANDLE get_display_device_init_mutex( void )
+ {
+     WCHAR bufferW[256];
+     UNICODE_STRING name = {.Buffer = bufferW};
+     OBJECT_ATTRIBUTES attr;
++    LARGE_INTEGER timeout;
++    NTSTATUS status;
+     char buffer[256];
+     HANDLE mutex;
++    static volatile ULONG last_timeout;
++    ULONG now = NtGetTickCount();
++    BOOL backoff;
+ 
+     snprintf( buffer, ARRAY_SIZE(buffer), "\\Sessions\\%u\\BaseNamedObjects\\display_device_init",
+               NtCurrentTeb()->Peb->SessionId );
+@@ -339,12 +353,27 @@
+ 
+     InitializeObjectAttributes( &attr, &name, OBJ_OPENIF, NULL, NULL );
+     if (NtCreateMutant( &mutex, MUTEX_ALL_ACCESS, &attr, FALSE ) < 0) return 0;
+-    NtWaitForSingleObject( mutex, FALSE, NULL );
++
++    /* After a timeout, try the mutex without waiting for a while. A failed try
++     * keeps the backoff going, so a stuck owner does not stall every call. */
++    backoff = last_timeout && (ULONG)(now - last_timeout) < DISPLAY_INIT_BACKOFF_MS;
++    timeout.QuadPart = backoff ? 0 : -10000LL * DISPLAY_INIT_TIMEOUT_MS;
++    status = NtWaitForSingleObject( mutex, FALSE, &timeout );
++    if (status == STATUS_TIMEOUT)
++    {
++        if (!backoff)
++            WARN( "Timed out waiting for the display device init mutex; keeping the cached display devices\n" );
++        last_timeout = now;
++        NtClose( mutex );
++        return 0;
++    }
++    last_timeout = 0;
+     return mutex;
+ }
+ 
+ static void release_display_device_init_mutex( HANDLE mutex )
+ {
++    if (!mutex) return;
+     NtReleaseMutant( mutex, NULL );
+     NtClose( mutex );
+ }
+@@ -521,6 +550,7 @@
+     HKEY hkey;
+ 
+     mutex = get_display_device_init_mutex();
++    if (!mutex) return FALSE;
+ 
+     if (!(hkey = reg_open_ascii_key( config_key, source->path ))) ret = FALSE;
+     else
+@@ -540,6 +570,7 @@
+     BOOL ret;
+ 
+     mutex = get_display_device_init_mutex();
++    if (!mutex) return FALSE;
+ 
+     if (!(hkey = reg_open_ascii_key( config_key, source->path ))) ret = FALSE;
+     else
+@@ -566,6 +597,7 @@
+     BOOL ret;
+ 
+     mutex = get_display_device_init_mutex();
++    if (!mutex) return FALSE;
+ 
+     if (!(hkey = reg_open_ascii_key( config_key, source->path ))) ret = FALSE;
+     else
+@@ -2545,6 +2577,7 @@
+     }
+ 
+     mutex = get_display_device_init_mutex();
++    if (!mutex) return TRUE; /* keep the cached display devices */
+ 
+     clear_display_devices();
+ 
+@@ -2836,12 +2869,22 @@
+     if (!force && !update_display_cache_from_registry( serial )) force = TRUE;
+     if (force)
+     {
+-        if (!get_vulkan_gpus( &ctx.vulkan_gpus )) WARN( "Failed to find any vulkan GPU\n" );
+-        if (!(status = update_display_devices( &ctx ))) commit_display_devices( &ctx );
+-        else WARN( "Failed to update display devices, status %#x\n", status );
+-        release_display_manager_ctx( &ctx );
++        HANDLE init_mutex = get_display_device_init_mutex();
++        if (init_mutex)
++        {
++            if (!get_vulkan_gpus( &ctx.vulkan_gpus )) WARN( "Failed to find any vulkan GPU\n" );
++            if (!(status = update_display_devices( &ctx ))) commit_display_devices( &ctx );
++            else WARN( "Failed to update display devices, status %#x\n", status );
++            release_display_manager_ctx( &ctx );
+ 
+-        ret = update_display_cache_from_registry( serial );
++            ret = update_display_cache_from_registry( serial );
++            release_display_device_init_mutex( init_mutex );
++        }
++        else
++        {
++            WARN( "Display device init mutex is busy; keeping the cached display devices\n" );
++            ret = TRUE;
++        }
+     }
+ 
+     if (!ret)

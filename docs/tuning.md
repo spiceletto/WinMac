@@ -133,12 +133,15 @@ For experiments, `WINMAC_UPSCALER_MODE` also accepts whole percentages from `58%
 
 ### Screen-probe reflections on Metal
 
-If reflective surfaces show colored speckles or bright flashes, try
-`WINMAC_METAL_INIT_PROBE_RAYS=1` (off by default). When the BVH builder
-is inactive and `WINMAC_RAY_SKIP` omits ray activation, this initializes
-the reused direction buffer before the screen probes evaluate ray requests.
-Both reflection outputs remain enabled. Look for `Metal initialized probe
-ray directions` in the log. Omit the switch for a control run.
+When the BVH builder is inactive and `WINMAC_RAY_SKIP` omits ray activation
+(the launcher's default), the screen probes' ray-direction buffer would hold
+whatever the reused allocation held before (hit records from earlier ray
+work), and bright square tiles or glowing hair in tile blocks can show.
+The buffer is cleared before the screen probes evaluate ray requests, as an
+unaliased allocation would start, so stale records light no probe tiles.
+This is on by default; `WINMAC_METAL_INIT_PROBE_RAYS=0` leaves the buffer
+alone for a control run. Both reflection outputs remain enabled. Look for
+`Metal initialized probe ray directions` in the log.
 
 ### Experimental M1 and M2 profile
 

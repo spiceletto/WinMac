@@ -1571,7 +1571,9 @@ impl Recording {
     /// adds validity flags to its packed directions. When activation is skipped,
     /// the memory can still contain three-word hits from RaytraceVBuffer.
     /// Start with the same zeroed storage as an unaliased allocation. Setting
-    /// bit 31 here would reject every ray before evaluation.
+    /// bit 31 here would reject every ray before evaluation. On by default while
+    /// activation is skipped; `WINMAC_METAL_INIT_PROBE_RAYS=0` leaves the buffer
+    /// alone (a control run).
     fn initialize_probe_rays(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
         let Some((shader, _)) = p.stages.first() else { return };
         // CS_ScreenProbes_EvaluateRayRequests, with and without ray binning.
@@ -1579,8 +1581,8 @@ impl Recording {
             return;
         }
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ENABLED.get_or_init(|| std::env::var("WINMAC_METAL_INIT_PROBE_RAYS").as_deref() == Ok("1"))
-            || crate::ray_skip::parts_at(false) & crate::ray_skip::ACTIVATE == 0
+        if !*ENABLED.get_or_init(|| std::env::var("WINMAC_METAL_INIT_PROBE_RAYS").as_deref() != Ok("0"))
+            || (crate::ray_skip::parts_at(false) | crate::ray_skip::parts_at(true)) & crate::ray_skip::ACTIVATE == 0
             || crate::pipeline::builder_runs()
         {
             return;
@@ -1661,8 +1663,25 @@ impl Recording {
                 let depth = image(ResourceType::Srv, crate::ambient::DEPTH);
                 crate::ambient_estimate::metal_raise(s, k, light, depth);
             }
-        } else if let Some(reflections) = image(ResourceType::Uav, crate::ambient::REFLECTIONS) {
-            crate::ambient_estimate::metal_hold(s, k, reflections);
+            if let Some(cloth) = image(ResourceType::Uav, crate::ambient::CLOTH) {
+                crate::ambient_estimate::metal_hold_cloth(s, k, cloth);
+            }
+        } else if role & crate::ambient_estimate::MARKS_WATER_REFLECTIONS != 0 {
+            if let Some(reflections) = image(ResourceType::Uav, crate::ambient_estimate::REFLECT_FALLBACK) {
+                crate::ambient_estimate::mark_water_reflections(reflections);
+            }
+        } else if role & crate::ambient_estimate::MARKS_ALPHA_REFLECTIONS != 0 {
+            if let Some(reflections) = image(ResourceType::Uav, crate::ambient_estimate::REFLECT_FALLBACK) {
+                crate::ambient_estimate::mark_alpha_reflections(reflections);
+            }
+        } else if role & crate::ambient_estimate::HOLDS_FLOAT_REFLECTIONS != 0 {
+            if let Some(reflections) = image(ResourceType::Uav, crate::ambient_estimate::REFLECT_FILL) {
+                crate::ambient_estimate::metal_hold_float(s, k, reflections);
+            }
+        } else if role & crate::ambient::ENDS_REFLECTIONS != 0 {
+            if let Some(reflections) = image(ResourceType::Uav, crate::ambient::REFLECTIONS) {
+                crate::ambient_estimate::metal_hold(s, k, reflections);
+            }
         }
     }
 

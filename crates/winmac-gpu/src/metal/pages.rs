@@ -243,6 +243,28 @@ fn is_page_covered(address: u64) -> bool {
     (bits[page >> 6].load(Ordering::Acquire) & (1u64 << (page & 63))) != 0
 }
 
+/// Whether any 64 KiB page of `[start, start + len)` is covered by a named
+/// title buffer or window. Lock-free, for lazy wrap creation to decide whether
+/// a computed-address shader could reach the range before a lookup does.
+pub(crate) fn any_covered(start: u64, len: u64) -> bool {
+    if len == 0 || start >= TOP {
+        return false;
+    }
+    let end = start.saturating_add(len).min(TOP);
+    let (first, last) = (start >> PAGE_SHIFT, (end - 1) >> PAGE_SHIFT);
+    let Some(bits) = COVERED.get() else { return false };
+    for page in first..=last {
+        let p = page as usize;
+        if p >> 6 >= bits.len() {
+            break;
+        }
+        if bits[p >> 6].load(Ordering::Acquire) & (1u64 << (p & 63)) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 static OWNERS: Mutex<Owners> = Mutex::new(Owners {
     level1: Vec::new(),
     blocks: Vec::new(),
@@ -380,10 +402,15 @@ impl Owners {
 /// A title buffer of `len` bytes at `start` is used: its pages are named
 /// (once).
 pub(crate) fn name_buffer(start: u64, len: u64) {
-    let mut o = owners();
-    if o.named.insert((start, len)) {
-        o.cover(start, len, 1);
+    {
+        let mut o = owners();
+        if o.named.insert((start, len)) {
+            o.cover(start, len, 1);
+        }
     }
+    // Cover first: a placeholder made just after this scan sees the pages
+    // covered and materializes itself; one made before is seen here.
+    super::memory::materialize_range(start, start.saturating_add(len));
 }
 
 /// A title buffer was released (`crate::shadow::unregister`): its pages,
@@ -409,11 +436,14 @@ pub(crate) fn name_holding(address: u64, len: u64) {
         name_buffer(start, len);
         return;
     }
-    let mut o = owners();
     let start = address & !(WINDOW - 1);
-    if o.windows.insert(start) {
-        o.cover(start, WINDOW, 1);
+    {
+        let mut o = owners();
+        if o.windows.insert(start) {
+            o.cover(start, WINDOW, 1);
+        }
     }
+    super::memory::materialize_range(start, start.saturating_add(WINDOW));
 }
 
 /// A wrap of `len` bytes of title memory at `va`, GPU address `gpu`: its

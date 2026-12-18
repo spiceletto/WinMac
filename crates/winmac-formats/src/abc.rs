@@ -234,6 +234,18 @@ impl Code {
         self.op(0x20)
     }
     #[must_use]
+    pub fn pop(self) -> Self {
+        self.op(0x29)
+    }
+    /// `ifeq offset`: pops two values and jumps by `offset` bytes (from the end of this instruction)
+    /// when they are loosely equal.
+    #[must_use]
+    pub fn ifeq(mut self, offset: i32) -> Self {
+        let bytes = offset.to_le_bytes();
+        self.0.extend([0x13, bytes[0], bytes[1], bytes[2]]);
+        self
+    }
+    #[must_use]
     pub fn pushtrue(self) -> Self {
         self.op(0x26)
     }

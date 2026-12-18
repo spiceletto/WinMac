@@ -416,6 +416,85 @@ static double pool_gib(NSMutableArray<id<MTLHeap>> *pool, int *n)
     return t / 1073741824.0;
 }
 
+// The process's physical footprint in GiB: the figure the HUD shows as RAM (Activity Monitor's figure,
+// Metal's buffers and textures in it). Returns 0 if the kernel query fails.
+static int process_footprint_gib(double *gib)
+{
+    task_vm_info_data_t vm;
+    mach_msg_type_number_t vcnt = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &vcnt) != KERN_SUCCESS) return 0;
+    u64 bytes = vm.phys_footprint ? (u64)vm.phys_footprint : (u64)vm.resident_size;
+    *gib = (double)bytes / 1073741824.0;
+    return 1;
+}
+
+// WINMAC_METAL_FOOTPRINT=1 (off unless set): with the memory line, every 30 s on a background thread, the task figures
+// (task_vm_info) and resident pages by VM region tag (names from mach/vm_statistics.h; other numbers print tagN).
+static int footprint_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("WINMAC_METAL_FOOTPRINT"); on = e && atoi(e); }
+    return on;
+}
+
+static const char *footprint_tag(unsigned int t)
+{
+    static const struct { int n; const char *s; } m[] = {
+        {0,"untagged"},{7,"malloc-tiny"},{43,"coreservices"},{51,"layerkit"},{88,"iosurface"},{100,"ioaccelerator"},
+        {230,"rosetta"},{231,"rosetta-thread-context"},{232,"rosetta-indirect-branch-map"},{234,"rosetta-executable-heap"},
+        {235,"rosetta-user-ldt"},{236,"rosetta-arena"},
+    };
+    for (size_t i = 0; i < sizeof m / sizeof *m; i++) if (m[i].n == t) return m[i].s;
+    if (t >= 1 && t <= 13) return "malloc";
+    return t >= 230 && t <= 239 ? "rosetta" : (t >= 240 && t <= 255 ? "app-specific" : NULL);
+}
+
+static void say_footprint_walk(const char *when, double dev)
+{
+    u64 began = now_ns(), all = 0, regions = 0;
+    struct { unsigned tag; u64 res; } s[24];
+    int n = 0, guard = 0;
+    long ps = sysconf(_SC_PAGESIZE); if (ps <= 0) ps = 4096;
+    mach_vm_address_t cur = 0; natural_t depth = 0;
+    for (; guard < 400000; guard++) {
+        mach_vm_address_t addr = cur; mach_vm_size_t size = 0; vm_region_submap_info_data_64_t info;
+        mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+        if (mach_vm_region_recurse(mach_task_self(), &addr, &size, &depth, (vm_region_recurse_info_t)&info, &count) != KERN_SUCCESS || !size) break;
+        if (info.is_submap) { depth++; continue; }
+        u64 b = (u64)info.pages_resident * (u64)ps; int k = 0;
+        for (regions++, all += b; k < n && s[k].tag != info.user_tag; k++) {}
+        if (k == n && n < 24) { s[n].tag = info.user_tag; s[n].res = 0; n++; }
+        if (k < n) s[k].res += b;
+        cur = addr + size > cur ? addr + size : cur + 1; depth = 0;
+    }
+    task_vm_info_data_t vm; mach_msg_type_number_t vc = TASK_VM_INFO_COUNT;
+    double fp = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &vc) == KERN_SUCCESS ? vm.phys_footprint / 1073741824.0 : 0.0;
+    if (fp > 0.0)
+        fprintf(stderr, "winmac_metal: footprint at %s: phys %.1f GiB, resident %.1f, internal %.1f, external %.1f, compressed %.1f; device %.1f GiB; minus device %.1f GiB\n",
+                when, fp, vm.resident_size / 1073741824.0, vm.internal / 1073741824.0, vm.external / 1073741824.0, vm.compressed / 1073741824.0, dev, fp - dev);
+    char line[1200]; size_t used = 0; u64 shown = 0;
+    for (int i = 0; i < n; i++) {
+        if (s[i].res < 4194304 || used + 64 >= sizeof line) continue;
+        const char *nm = footprint_tag(s[i].tag); char lab[40];
+        if (nm) snprintf(lab, sizeof lab, "%s", nm); else snprintf(lab, sizeof lab, "tag%u", s[i].tag);
+        used += (size_t)snprintf(line + used, sizeof line - used, "%s%s %.0f MiB", used ? "; " : "", lab, s[i].res / 1048576.0);
+        shown += s[i].res;
+    }
+    fprintf(stderr, "winmac_metal: footprint regions at %s: %.0f MiB in %llu regions (%.0f other; %llu ms): %s\n",
+            when, all / 1048576.0, (unsigned long long)regions, (all - shown) / 1048576.0,
+            (unsigned long long)((now_ns() - began) / 1000000ull), line);
+}
+
+static void say_footprint(const char *when, double dev)
+{
+    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    static u64 last;
+    if (!footprint_on()) return;
+    u64 now = now_ns(); int go = 0;
+    os_unfair_lock_lock(&lock); if (!last || now - last >= 30000000000ull) { last = now; go = 1; } os_unfair_lock_unlock(&lock);
+    if (go) dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ say_footprint_walk(when, dev); });
+}
+
 // GPU memory and residency summary, reported on GPU errors and refused wraps.
 // The alias pool's placement heaps alive now and their bytes (entry 21; WINMAC_METAL_ALIAS_SHARE).
 static _Atomic long long placed_heaps, placed_heap_bytes;
@@ -430,9 +509,16 @@ static void say_memory(const char *when)
     os_unfair_lock_lock(&residency_lock);
     u64 resident = residency.allocatedSize, count = residency.allocationCount;
     os_unfair_lock_unlock(&residency_lock);
-    fprintf(stderr, "winmac_metal: memory at %s: device %.1f GiB allocated of %.1f GiB working set; residency set %.1f GiB in %llu allocations\n",
+    char footprint[48];
+    double fp_gib = 0.0;
+    if (process_footprint_gib(&fp_gib))
+        snprintf(footprint, sizeof footprint, "%.1f GiB", fp_gib);
+    else
+        snprintf(footprint, sizeof footprint, "unavailable");
+    fprintf(stderr, "winmac_metal: memory at %s: device %.1f GiB allocated of %.1f GiB working set; residency set %.1f GiB in %llu allocations; process footprint %s\n",
             when, device.currentAllocatedSize / 1073741824.0, device.recommendedMaxWorkingSetSize / 1073741824.0,
-            resident / 1073741824.0, count);
+            resident / 1073741824.0, count, footprint);
+    say_footprint(when, device.currentAllocatedSize / 1073741824.0);
 }
 
 // WINMAC_METAL_CPU_TIMES=1: time spent waiting for the residency lock and adding in make_resident, and committing the set in submit.
@@ -1495,8 +1581,11 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     }
 
     // The Mac's CPU (all cores, from the host's tick counts) and the program's memory (its physical footprint, the
-    // figure Activity Monitor shows, Metal's buffers and textures in it), twice a second: two kernel calls.
-    if (last_sys_update == 0 || now - last_sys_update >= 500000000ull) {
+    // figure Activity Monitor shows, Metal's buffers and textures in it), once a second: two kernel calls, measured
+    // about 0.5 us each on the M5 (host_statistics 0.49 us, task_info 0.42 us), on real frames only (frame
+    // generation reuses the saved values), no GPU work or allocation. The log's 5 s memory line reads the same
+    // figure with the same helper.
+    if (last_sys_update == 0 || now - last_sys_update >= 1000000000ull) {
         last_sys_update = now;
         host_cpu_load_info_data_t cpu;
         mach_msg_type_number_t ccnt = HOST_CPU_LOAD_INFO_COUNT;
@@ -1515,12 +1604,8 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
             prev_total = total;
             have_cpu = 1;
         }
-        task_vm_info_data_t vm;
-        mach_msg_type_number_t vcnt = TASK_VM_INFO_COUNT;
-        if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &vcnt) == KERN_SUCCESS) {
-            u64 bytes = vm.phys_footprint ? (u64)vm.phys_footprint : (u64)vm.resident_size;
-            disp_ram_gb = (double)bytes / 1073741824.0;
-        }
+        double ram_gb;
+        if (process_footprint_gib(&ram_gb)) disp_ram_gb = ram_gb;
     }
 
     // Rows are text with '\x01' switching dim (labels, units) on and off and '\x02' frame generation's chip.
@@ -5123,7 +5208,7 @@ static id<MTLComputePipelineState> expand_rects_pipeline(int rewrite)
 static const char *AMBIENT_SOURCE =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
-    "constant uint CX = 64u, CY = 36u, CELLS = 2304u, PX = 160u, PY = 90u, FLOOR_AT = 2u * 2304u + 1u;\n"
+    "constant uint CX = 64u, CY = 36u, CELLS = 2304u, PX = 160u, PY = 90u, FLOOR_AT = 2u * 2304u + 1u, CCELLS = 144u, COARSE_L = FLOOR_AT + 1u, COARSE_P = COARSE_L + 144u;\n"
     "struct AmbientSet {\n"
     "    float level; float strength; float radius; float near_z;\n"
     "    float tan_y; float follow; float most; uint width;\n"
@@ -5132,9 +5217,10 @@ static const char *AMBIENT_SOURCE =
     "    float mean_part; float turn; float least_part; float most_part;\n"
     "    float sky_gain; float sky_least; float sky_power; float floor_r;\n"
     "    float floor_g; float floor_b; uint sky_width; uint sky_height;\n"
-    "    float reflect_least;\n"
+    "    float reflect_least; float no_self;\n"
     "};\n"
     "static inline float luma(float3 c) { return dot(c, float3(0.2126f, 0.7152f, 0.0722f)); }\n"
+    "static inline float own_weight(float dd, float inv_r2) { float own = saturate(dd * inv_r2 - 1.0f); return own * own * (3.0f - 2.0f * own); }\n"
     "static inline float3 seen(texture2d<float, access::read> depth, int2 p, float2 size, float near_z, float tan_y) {\n"
     "    int2 c = clamp(p, int2(0, 0), int2(size) - 1);\n"
     "    float d = depth.read(uint2(c)).x;\n"
@@ -5156,18 +5242,33 @@ static const char *AMBIENT_SOURCE =
     "}\n"
     "kernel void ambient_keep(device float4 *cells [[buffer(0)]], constant AmbientSet &s [[buffer(2)]],\n"
     "                         texture2d<float, access::read> radiance [[texture(1)]], uint2 at [[thread_position_in_grid]]) {\n"
-    "    if (at.x >= CX || at.y >= CY) return;\n"
+    "    if (at.x >= CX || at.y >= CY || s.width == 0u || s.height == 0u) return;\n"
+    "    uint x0 = min(at.x * s.width / CX, s.width - 1u);\n"
+    "    uint x1 = min(max(x0 + 1u, (at.x + 1u) * s.width / CX), s.width);\n"
+    "    uint y0 = min(at.y * s.height / CY, s.height - 1u);\n"
+    "    uint y1 = min(max(y0 + 1u, (at.y + 1u) * s.height / CY), s.height);\n"
+    "    uint sx_step = max(1u, (x1 - x0 + 23u) / 24u);\n"
+    "    uint sy_step = max(1u, (y1 - y0 + 23u) / 24u);\n"
     "    float3 sum = float3(0.0f);\n"
-    "    for (uint y = 0; y < 5; y++)\n"
-    "        for (uint x = 0; x < 5; x++) {\n"
-    "            uint2 p = uint2((float2(at) + (float2(x, y) + 0.5f) / 5.0f) * float2(s.width, s.height) / float2(CX, CY));\n"
-    "            p = min(p, uint2(s.width - 1, s.height - 1));\n"
-    "            float3 c = radiance.read(p).xyz;\n"
+    "    uint count = 0u;\n"
+    "    for (uint y = y0; y < y1; y += sy_step)\n"
+    "        for (uint x = x0; x < x1; x += sx_step) {\n"
+    "            float3 c = radiance.read(uint2(x, y)).xyz;\n"
     "            bool sane = c.x >= 0.0f && c.y >= 0.0f && c.z >= 0.0f && c.x < 65100.0f && c.y < 65100.0f && c.z < 65100.0f;\n"
     "            if (!sane) c = float3(0.0f);\n"
-    "            sum += c / max(1.0f, luma(c) / 20.0f);\n"
+    "            float peak = max(luma(c), 0.5f * max(c.x, max(c.y, c.z)));\n"
+    "            sum += c / max(1.0f, peak / 4.0f);\n"
+    "            count++;\n"
     "        }\n"
-    "    cells[at.y * CX + at.x] = float4(sum / 25.0f, 1.0f);\n"
+    "    uint ci = at.y * CX + at.x;\n"
+    "    float3 now = sum / max(float(count), 1.0f);\n"
+    "    float4 prev = cells[ci];\n"
+    "    if (prev.w > 0.0f && s.follow < 1.0f && all(isfinite(prev.xyz))) {\n"
+    "        float la = max(luma(now), 1e-5f), lb = max(luma(prev.xyz), 1e-5f);\n"
+    "        if (!(s.jump > 0.0f && max(la / lb, lb / la) > s.jump))\n"
+    "            now = mix(prev.xyz, now, clamp(s.follow * 3.0f, 0.15f, 0.35f));\n"
+    "    }\n"
+    "    cells[ci] = float4(now, 1.0f);\n"
     "}\n"
     "kernel void ambient_mean(device float4 *cells [[buffer(0)]], constant AmbientSet &s [[buffer(2)]],\n"
     "                         texture2d<float, access::read> sky [[texture(2)]]) {\n"
@@ -5198,12 +5299,74 @@ static const char *AMBIENT_SOURCE =
     "    }\n"
     "    cells[FLOOR_AT] = float4(least_light, 1.0f);\n"
     "}\n"
+    "static inline float depth_z(texture2d<float, access::read> depth, int2 p, int2 dmax, float near_z) {\n"
+    "    int2 c = clamp(p, int2(0), dmax);\n"
+    "    return min(near_z / max(depth.read(uint2(c)).x, 1e-7f), 1000.0f);\n"
+    "}\n"
+    "static inline float rad_luma(texture2d<float, access::read> rad, int2 rp) {\n"
+    "    float3 rc = rad.read(uint2(rp)).xyz;\n"
+    "    bool ok = rc.x >= 0.0f && rc.y >= 0.0f && rc.z >= 0.0f && rc.x < 65100.0f && rc.y < 65100.0f && rc.z < 65100.0f;\n"
+    "    float lc = ok ? luma(rc) : 0.0f;\n"
+    "    return lc / max(1.0f, lc / 20.0f);\n"
+    "}\n"
     "kernel void ambient_place(device float4 *cells [[buffer(0)]], constant AmbientSet &s [[buffer(2)]],\n"
-    "                          texture2d<float, access::read> depth [[texture(1)]], uint2 at [[thread_position_in_grid]]) {\n"
+    "                          texture2d<float, access::read> depth [[texture(1)]], texture2d<float, access::read> rad [[texture(2)]],\n"
+    "                          uint2 at [[thread_position_in_grid]], uint2 tid [[thread_position_in_threadgroup]]) {\n"
     "    if (at.x >= CX || at.y >= CY) return;\n"
     "    float2 size = float2(s.width, s.height);\n"
-    "    float3 p = seen(depth, int2((float2(at) + 0.5f) * size / float2(CX, CY)), size, s.near_z, s.tan_y);\n"
-    "    cells[CELLS + 1u + at.y * CX + at.x] = float4(p, p.z * p.z);\n"
+    "    float3 p;\n"
+    "    if (s.sky_width == 0u || s.sky_height == 0u) {\n"
+    "        p = seen(depth, int2((float2(at) + 0.5f) * size / float2(CX, CY)), size, s.near_z, s.tan_y);\n"
+    "    } else {\n"
+    "        float2 rsize = float2(s.sky_width, s.sky_height);\n"
+    "        int2 dmax = int2(s.width - 1u, s.height - 1u);\n"
+    "        uint rx0 = min(at.x * s.sky_width / CX, s.sky_width - 1u);\n"
+    "        uint rx1 = min(max(rx0 + 1u, (at.x + 1u) * s.sky_width / CX), s.sky_width);\n"
+    "        uint ry0 = min(at.y * s.sky_height / CY, s.sky_height - 1u);\n"
+    "        uint ry1 = min(max(ry0 + 1u, (at.y + 1u) * s.sky_height / CY), s.sky_height);\n"
+    "        uint sx_step = max(1u, (rx1 - rx0 + 15u) / 16u);\n"
+    "        uint sy_step = max(1u, (ry1 - ry0 + 15u) / 16u);\n"
+    "        float2 ndc_s = float2(0.0f); float logz_s = 0.0f, w_s = 0.0f;\n"
+    "        for (uint ry = ry0; ry < ry1; ry += sy_step)\n"
+    "            for (uint rx = rx0; rx < rx1; rx += sx_step) {\n"
+    "                int2 rp = int2(int(rx), int(ry));\n"
+    "                int2 dp0 = clamp(int2(float2(rp) * size / rsize), int2(0), dmax);\n"
+    "                int2 dp = clamp(int2((float2(rp) + 0.5f) * size / rsize), int2(0), dmax);\n"
+    "                float lc = rad_luma(rad, rp);\n"
+    "                float z00 = depth_z(depth, dp0, dmax, s.near_z), z10 = depth_z(depth, dp0 + int2(1, 0), dmax, s.near_z);\n"
+    "                float z01 = depth_z(depth, dp0 + int2(0, 1), dmax, s.near_z), z11 = depth_z(depth, dp0 + int2(1, 1), dmax, s.near_z);\n"
+    "                float a0 = max(z00, z10), b0 = min(z00, z10), a1 = max(z01, z11), b1 = min(z01, z11);\n"
+    "                float z = sqrt(max(min(a0, a1) * max(b0, b1), 1e-8f));\n"
+    "                float lw = lc + 1e-4f;\n"
+    "                ndc_s += lw * ((float2(dp) + 0.5f) / size * 2.0f - 1.0f);\n"
+    "                logz_s += lw * log(max(z, 1e-4f)); w_s += lw;\n"
+    "            }\n"
+    "        float2 ndc = ndc_s / w_s; float z = exp(logz_s / w_s);\n"
+    "        p = float3(ndc.x * s.tan_y * size.x / size.y * z, -ndc.y * s.tan_y * z, z);\n"
+    "    }\n"
+    "    uint pi = CELLS + 1u + at.y * CX + at.x;\n"
+    "    float4 prev = cells[pi];\n"
+    "    if (prev.w > 0.0f && prev.z > 1e-4f && all(isfinite(prev.xyz)) && s.follow < 1.0f && cells[CELLS].w > 0.002f) {\n"
+    "        float z_new = exp(mix(log(prev.z), log(max(p.z, 1e-4f)), 0.25f));\n"
+    "        float2 ray = mix(prev.xy / prev.z, p.xy / max(p.z, 1e-4f), 0.25f);\n"
+    "        p = float3(ray * z_new, z_new);\n"
+    "    }\n"
+    "    cells[pi] = float4(p, p.z * p.z);\n"
+    "    threadgroup float3 tg_l[32], tg_p[32];\n"
+    "    uint li = tid.y * 8u + tid.x;\n"
+    "    tg_l[li] = cells[at.y * CX + at.x].xyz; tg_p[li] = p;\n"
+    "    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "    if ((tid.x == 0u || tid.x == 4u) && tid.y == 0u) {\n"
+    "        float3 ls = float3(0.0f); float2 rs = float2(0.0f); float ws = 0.0f, wm = 0.0f, lz = 0.0f;\n"
+    "        for (uint dy = 0u; dy < 4u; dy++) for (uint dx = 0u; dx < 4u; dx++) {\n"
+    "            uint k = dy * 8u + tid.x + dx; float3 cl = tg_l[k], cp = tg_p[k]; float lw = luma(cl) + 1e-3f;\n"
+    "            ls += lw * cl; rs += lw * (cp.xy / max(cp.z, 1e-4f)); lz += lw * log(max(cp.z, 1e-4f)); ws += lw; wm = max(wm, lw);\n"
+    "        }\n"
+    "        float iw = 1.0f / max(ws, 1e-6f), bz = exp(lz * iw), eff = clamp(ws / max(wm, 1e-6f), 1.0f, 16.0f);\n"
+    "        uint bi = (at.y >> 2u) * 16u + (at.x >> 2u);\n"
+    "        cells[COARSE_L + bi] = float4(ls * iw, 1.0f);\n"
+    "        cells[COARSE_P + bi] = float4((rs * iw) * bz, bz, eff * bz * bz);\n"
+    "    }\n"
     "}\n"
     "kernel void ambient_gather(device const float4 *cells [[buffer(0)]], device float4 *points [[buffer(1)]],\n"
     "#if AMBIENT_DEPTH_CACHE\n"
@@ -5218,6 +5381,7 @@ static const char *AMBIENT_SOURCE =
     "    sample_z[at.y * PX + at.x] = p.z;\n"
     "#endif\n"
     "    float r2 = 0.25f + 0.0025f * p.z * p.z;\n"
+    "    float inv_r2 = 1.0f / r2;\n"
     "    float whole = 0.0f;\n"
     "    float3 toward = float3(0.0f), light = float3(0.0f), red = float3(0.0f), green = float3(0.0f), blue = float3(0.0f);\n"
     // Six divides the 2,304 cells exactly. Keep every sample and the accumulation order.
@@ -5238,6 +5402,8 @@ static const char *AMBIENT_SOURCE =
     "        float w = c.w / (dd + r2);\n"
     "        float3 dir = d / sqrt(dd + 0.25f * r2);\n"
     "#endif\n"
+    // Not lit by the cells at its own place (WINMAC_AMBIENT_NO_SELF, as ambient_estimate_set.rs).
+    "        if (s.no_self > 0.0f) w *= own_weight(dd, inv_r2);\n"
     "        whole += w; toward += w * dir; light += w * L;\n"
     "        red += w * L.x * dir; green += w * L.y * dir; blue += w * L.z * dir;\n"
     "    }\n"
@@ -5306,9 +5472,9 @@ static const char *AMBIENT_SOURCE =
     "        float2 f = g - float2(g0);\n"
     "        float4 sr = float4(0.0f), sg = float4(0.0f), sb = float4(0.0f);\n"
     "#if AMBIENT_SHADE\n"
-    "        float invZ = 1.0f / c.z;\n"
+    "        float invZ = 1.0f / max(c.z, 1e-4f);\n"
     "#endif\n"
-    "        float sum = 0.0f;\n"
+    "        float sum = 0.0f, best_err = 1e9f;\n"
     "        for (int k = 0; k < 4; k++) {\n"
     "            int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX - 1, PY - 1));\n"
     "#if AMBIENT_DEPTH_CACHE\n"
@@ -5318,10 +5484,11 @@ static const char *AMBIENT_SOURCE =
     "#endif\n"
     "            float bx = (k & 1) != 0 ? f.x : 1.0f - f.x;\n"
     "            float by = (k >> 1) != 0 ? f.y : 1.0f - f.y;\n"
+    "            best_err = min(best_err, abs(z - c.z) / max(min(z, c.z), 1e-4f));\n"
     "#if AMBIENT_SHADE\n"
     "            float w = fast::divide(bx * by + 1e-3f, 0.02f + abs(z - c.z) * invZ);\n"
     "#else\n"
-    "            float w = (bx * by + 1e-3f) / (0.02f + abs(z - c.z) / c.z);\n"
+    "            float w = (bx * by + 1e-3f) / (0.02f + abs(z - c.z) / max(c.z, 1e-4f));\n"
     "#endif\n"
     "            uint at0 = uint(q.y * int(PX) + q.x) * 3u;\n"
     "            sr += w * points[at0]; sg += w * points[at0 + 1u]; sb += w * points[at0 + 2u]; sum += w;\n"
@@ -5335,6 +5502,23 @@ static const char *AMBIENT_SOURCE =
     "        float3 lit = all + s.turn * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;\n"
     "#endif\n"
     "        lit = clamp(lit, s.least_part * all, s.most_part * all);\n"
+    "        if (best_err > 0.15f) {\n"
+    "            float r2 = 0.25f + 0.0025f * c.z * c.z, whole = 0.0f, toward_n = 0.0f;\n"
+    "            float inv_r2 = 1.0f / r2;\n"
+    "            float3 light_sum = float3(0.0f), dir_lit = float3(0.0f);\n"
+    "            for (uint ci = 0u; ci < CCELLS; ci++) {\n"
+    "                float4 cp = cells[COARSE_P + ci]; float3 L = cells[COARSE_L + ci].xyz;\n"
+    "                float3 dv = cp.xyz - c; float dd = dot(dv, dv); float cw = cp.w / (dd + r2);\n"
+    "                if (s.no_self > 0.0f) cw *= own_weight(dd, inv_r2);\n"
+    "                float dn = dot(dv, n) / sqrt(dd + 0.25f * r2);\n"
+    "                whole += cw; toward_n += cw * dn; light_sum += cw * L; dir_lit += (cw * dn) * L;\n"
+    "            }\n"
+    "            whole = max(whole, 1e-6f); float3 fb_all = light_sum / whole;\n"
+    "            float3 fb_dot = dir_lit / whole - fb_all * (toward_n / whole);\n"
+    "            float3 fb_lit = clamp(fb_all + s.turn * fb_dot, s.least_part * fb_all, s.most_part * fb_all);\n"
+    "            float blend = saturate((best_err - 0.15f) / 0.15f);\n"
+    "            lit = mix(lit, fb_lit, blend * blend * (3.0f - 2.0f * blend));\n"
+    "        }\n"
     "        found = mix(lit, around.xyz, s.mean_part) * s.level * open;\n"
     "    }\n"
     "    found = max(found, cells[FLOOR_AT].xyz * open);\n"
@@ -5362,32 +5546,117 @@ static const char *AMBIENT_SOURCE =
     "    float has = luma(c.xyz);\n"
     "    if (has > cap) scattered.write(float4(c.xyz * (cap / has), c.w), at);\n"
     "}\n"
+    "static inline float3 sample_points_bilinear(device const float4 *points, float2 uv) {\n"
+    "    float2 g = uv * float2(PX, PY) - 0.5f;\n"
+    "    int2 g0 = int2(floor(g)); float2 f = g - float2(g0);\n"
+    "    float3 acc = float3(0.0f);\n"
+    "    for (int k = 0; k < 4; k++) {\n"
+    "        int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX - 1, PY - 1));\n"
+    "        float bx = (k & 1) != 0 ? f.x : 1.0f - f.x; float by = (k >> 1) != 0 ? f.y : 1.0f - f.y;\n"
+    "        uint at0 = uint(q.y * int(PX) + q.x) * 3u;\n"
+    "        acc += (bx * by) * float3(points[at0].w, points[at0 + 1u].w, points[at0 + 2u].w);\n"
+    "    }\n"
+    "    return acc;\n"
+    "}\n"
+    "static inline float3 sample_points_depth(device const float4 *cells, device const float4 *points,\n"
+    "    texture2d<float, access::read> depth, float2 uv, float2 dsize, float near_z, float tan_y, float no_self) {\n"
+    "    float3 c = seen(depth, int2(uv * dsize), dsize, near_z, tan_y);\n"
+    "    float2 g = uv * float2(PX, PY) - 0.5f;\n"
+    "    int2 g0 = int2(floor(g)); float2 f = g - float2(g0);\n"
+    "    float3 acc = float3(0.0f); float sum = 0.0f, best_err = 1e9f;\n"
+    "    for (int k = 0; k < 4; k++) {\n"
+    "        int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX - 1, PY - 1));\n"
+    "        float z = seen(depth, int2((float2(q) + 0.5f) * dsize / float2(PX, PY)), dsize, near_z, tan_y).z;\n"
+    "        float bx = (k & 1) != 0 ? f.x : 1.0f - f.x; float by = (k >> 1) != 0 ? f.y : 1.0f - f.y;\n"
+    "        float err = abs(z - c.z) / max(c.z, 1e-4f);\n"
+    "        best_err = min(best_err, abs(z - c.z) / max(min(z, c.z), 1e-4f));\n"
+    "        float w = (bx * by + 1e-3f) / (0.02f + err);\n"
+    "        uint at0 = uint(q.y * int(PX) + q.x) * 3u;\n"
+    "        acc += w * float3(points[at0].w, points[at0 + 1u].w, points[at0 + 2u].w); sum += w;\n"
+    "    }\n"
+    "    float3 seen_there = acc / sum;\n"
+    "    if (best_err > 0.15f) {\n"
+    "        float r2 = 0.25f + 0.0025f * c.z * c.z, whole = 0.0f; float3 ls = float3(0.0f);\n"
+    "        float inv_r2 = 1.0f / r2;\n"
+    "        for (uint ci = 0u; ci < CCELLS; ci++) {\n"
+    "            float4 cp = cells[COARSE_P + ci];\n"
+    "            float3 dv = cp.xyz - c; float dd = dot(dv, dv); float cw = cp.w / (dd + r2);\n"
+    "            if (no_self > 0.0f) cw *= own_weight(dd, inv_r2);\n"
+    "            whole += cw; ls += cw * cells[COARSE_L + ci].xyz;\n"
+    "        }\n"
+    "        float blend = saturate((best_err - 0.15f) / 0.15f);\n"
+    "        seen_there = mix(seen_there, ls / max(whole, 1e-6f), blend * blend * (3.0f - 2.0f * blend));\n"
+    "    }\n"
+    "    return seen_there;\n"
+    "}\n"
     "kernel void ambient_hold(device const float4 *cells [[buffer(0)]], device const float4 *points [[buffer(1)]],\n"
-    "                         constant AmbientSet &s [[buffer(2)]], texture2d<uint, access::read_write> light [[texture(0)]],\n"
-    "                         uint2 at [[thread_position_in_grid]]) {\n"
+    "    constant AmbientSet &s [[buffer(2)]], texture2d<uint, access::read_write> light [[texture(0)]],\n"
+    "    texture2d<float, access::read> depth [[texture(1)]], uint2 at [[thread_position_in_grid]]) {\n"
     "    if (at.x >= s.width || at.y >= s.height) return;\n"
-    "    uint2 q = min(uint2((float2(at) + 0.5f) / float2(s.width, s.height) * float2(PX, PY)), uint2(PX - 1u, PY - 1u));\n"
-    "    uint at0 = (q.y * PX + q.x) * 3u;\n"
-    "    float3 seen_there = float3(points[at0].w, points[at0 + 1u].w, points[at0 + 2u].w);\n"
-    "    float cap = max(luma(mix(seen_there, cells[CELLS].xyz, s.mean_part)) * s.level, luma(cells[FLOOR_AT].xyz)) * s.held;\n"
-    "    float3 there = unpack9995(light.read(at).x);\n"
+    "    uint raw = light.read(at).x;\n"
+    "    if (s.reflect_least < 0.0f && raw == 0u) return;\n"
+    "    float2 size = float2(s.width, s.height);\n"
+    "    float2 uv = (float2(at) + 0.5f) / size;\n"
+    "    float3 seen_there = (s.flat != 0u)\n"
+    "        ? sample_points_bilinear(points, uv)\n"
+    "        : sample_points_depth(cells, points, depth, uv, size, s.near_z, s.tan_y, s.no_self);\n"
+    "    float3 around = mix(seen_there, cells[CELLS].xyz, s.mean_part) * s.level;\n"
+    "    if (luma(around) < luma(cells[FLOOR_AT].xyz)) around = cells[FLOOR_AT].xyz;\n"
+    "    float around_luma = max(luma(around), 1e-6f);\n"
+    "    float cap = around_luma * s.held;\n"
+    "    float3 there = unpack9995(raw);\n"
     "    float has = luma(there);\n"
+    "    float max_c = max(there.x, max(there.y, there.z));\n"
+    "    float min_c = min(there.x, min(there.y, there.z));\n"
+    "    if (s.reflect_least < 0.0f) {\n"
+    "        if (has > cap) {\n"
+    "            light.write(uint4(pack9995(around * s.held), 0u, 0u, 0u), at);\n"
+    "        } else if (has > 1e-4f && (max_c > has * 2.2f || min_c < 0.05f * max_c)) {\n"
+    "            light.write(uint4(pack9995(around * (has / around_luma)), 0u, 0u, 0u), at);\n"
+    "        }\n"
+    "        return;\n"
+    "    }\n"
     "    if (has > cap) {\n"
-    "        light.write(uint4(pack9995(there * (cap / has)), 0u, 0u, 0u), at);\n"
-    "    } else if (s.reflect_least > 0.0f) {\n"
-    "        float3 around = mix(seen_there, cells[CELLS].xyz, s.mean_part) * s.level;\n"
-    "        if (luma(around) < luma(cells[FLOOR_AT].xyz)) around = cells[FLOOR_AT].xyz;\n"
-    "        float3 least = around * s.reflect_least;\n"
-    "        if (has < luma(least)) light.write(uint4(pack9995(least), 0u, 0u, 0u), at);\n"
+    "        float3 scaled = there * (cap / has);\n"
+    "        float over = saturate((has / max(cap, 1e-6f) - 32.0f) / 64.0f);\n"
+    "        float neon = saturate((max_c / max(has, 1e-6f) - 2.4f) / 0.8f);\n"
+    "        float pure_cg = (min_c < 0.02f * max_c && has > cap * 4.0f) ? 1.0f : 0.0f;\n"
+    "        float desat = max(over, max(neon, pure_cg));\n"
+    "        light.write(uint4(pack9995(mix(scaled, around * s.held, desat)), 0u, 0u, 0u), at);\n"
+    "    } else if (s.reflect_least > 0.0f && has < around_luma * s.reflect_least) {\n"
+    "        light.write(uint4(pack9995(around * s.reflect_least), 0u, 0u, 0u), at);\n"
+    "    } else if (has > 1e-4f && (max_c > has * 2.4f || (min_c < 0.02f * max_c && has > cap * 0.4f))) {\n"
+    "        float neon = saturate((max_c / max(has, 1e-6f) - 2.4f) / 0.8f);\n"
+    "        float desat = (min_c < 0.02f * max_c && has > cap * 0.4f) ? max(neon, 0.85f) : neon;\n"
+    "        light.write(uint4(pack9995(mix(there, around * (has / around_luma), desat)), 0u, 0u, 0u), at);\n"
+    "    }\n"
+    "}\n"
+    "// Half-res float glass reflections: bilinear light lookup, soft roll-off above the cap\n"
+    "// toward 4x the cap (keep in sync with ambient_estimate_set.rs HOLD_F).\n"
+    "kernel void ambient_hold_f(device const float4 *cells [[buffer(0)]], device const float4 *points [[buffer(1)]],\n"
+    "    constant AmbientSet &s [[buffer(2)]], texture2d<float, access::read_write> light [[texture(0)]],\n"
+    "    uint2 at [[thread_position_in_grid]]) {\n"
+    "    if (at.x >= s.width || at.y >= s.height) return;\n"
+    "    float2 uv = (float2(at) + 0.5f) / float2(s.width, s.height);\n"
+    "    float3 seen_there = sample_points_bilinear(points, uv);\n"
+    "    float cap = max(luma(mix(seen_there, cells[CELLS].xyz, s.mean_part)) * s.level, luma(cells[FLOOR_AT].xyz)) * s.held;\n"
+    "    float4 there = light.read(at);\n"
+    "    float has = luma(there.xyz);\n"
+    "    if (!(has >= 0.0f && has < 65100.0f)) light.write(float4(0.0f, 0.0f, 0.0f, there.w), at);\n"
+    "    else if (has > cap) {\n"
+    "        float top = cap * 4.0f;\n"
+    "        float room = max(top - cap, 1e-6f);\n"
+    "        float rolled = cap <= 0.0f ? 0.0f : cap + room * (1.0f - exp(-(has - cap) / room));\n"
+    "        light.write(float4(there.xyz * (rolled / max(has, 1e-6f)), there.w), at);\n"
     "    }\n"
     "}\n";
 
 static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
 {
-    static id<MTLComputePipelineState> made[7];
+    static id<MTLComputePipelineState> made[8];
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        ambient_cells = [device newBufferWithLength:(2 * 2304 + 2) * 16 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+        ambient_cells = [device newBufferWithLength:(2 * 2304 + 2 + 2 * 144) * 16 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
         ambient_points = [device newBufferWithLength:160 * 90 * 48 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
         if (ambient_cells) memset(ambient_cells.contents, 0, ambient_cells.length);
         if (ambient_points) memset(ambient_points.contents, 0, ambient_points.length);
@@ -5413,8 +5682,8 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
         }
         id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:AMBIENT_SOURCE] options:co error:&e];
         if (!l) fprintf(stderr, "winmac_metal: ambient library failed: %s\n", e.localizedDescription.UTF8String ?: "?");
-        static NSString *names[7] = {@"ambient_keep", @"ambient_mean", @"ambient_place", @"ambient_gather", @"ambient_raise", @"ambient_air", @"ambient_hold"};
-        for (int i = 0; i < 7; i++) {
+        static NSString *names[8] = {@"ambient_keep", @"ambient_mean", @"ambient_place", @"ambient_gather", @"ambient_raise", @"ambient_air", @"ambient_hold", @"ambient_hold_f"};
+        for (int i = 0; i < 8; i++) {
             id<MTLFunction> f = [l newFunctionWithName:names[i]];
             made[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
             if (!made[i]) fprintf(stderr, "winmac_metal: ambient[%d] failed: %s\n", i, e.localizedDescription.UTF8String ?: "?");
@@ -5450,7 +5719,7 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
                 fprintf(stderr, "winmac_metal: ambient depth cache unavailable, using original pipelines\n");
         }
     });
-    return pass < 7 ? made[pass] : nil;
+    return pass < 8 ? made[pass] : nil;
 }
 
 static id<MTLComputePipelineState> clamp_batch_pipeline(void)
@@ -7836,8 +8105,8 @@ static NTSTATUS submit(void *p)
                 depth_gather = store_depth ? o : NULL;
                 if (store_depth) ap = cached_gather;
                 if (use_depth) ap = cached_raise;
-                static const MTLSize tgs[7] = {
-                    {8, 4, 1}, {1, 1, 1}, {8, 4, 1}, {8, 2, 1}, {8, 8, 1}, {8, 8, 2}, {8, 8, 1}
+                static const MTLSize tgs[8] = {
+                    {8, 4, 1}, {1, 1, 1}, {8, 4, 1}, {8, 2, 1}, {8, 8, 1}, {8, 8, 2}, {8, 8, 1}, {8, 8, 1}
                 };
                 // The stream counts 8x8 shading tiles. Combine 4x4 of them;
                 // ambient_raise bounds-checks the last partial row and column.
@@ -8705,8 +8974,14 @@ static NTSTATUS make_buffer_view(void *p)
 
 // Shared buffer heap pool for PhysicalHeap sections <= 32 MiB (64 KiB aligned),
 // keeping the residency set small even when the title allocates many small
-// physical-page sections.
-static const NSUInteger BUF_HEAP_BYTES = 256ull << 20;
+// physical-page sections. 64 MiB heaps strand less unused space than 256 MiB
+// ones between sections; WINMAC_METAL_BUF_HEAP_MB overrides (32 to 256).
+static NSUInteger buf_heap_bytes(void)
+{
+    static NSUInteger v;
+    if (!v) { const char *e = getenv("WINMAC_METAL_BUF_HEAP_MB"); int mb = e ? atoi(e) : 64; v = (NSUInteger)(mb < 32 ? 32 : mb > 256 ? 256 : mb) << 20; }
+    return v;
+}
 static const NSUInteger BUF_HEAP_MAX_ALLOC = 32ull << 20;
 
 // 16: allocates a shared, untracked Metal buffer of `len` bytes (zeroed) for
@@ -8724,41 +8999,44 @@ static NTSTATUS make_buffer(void *p)
         MTLResourceOptions opts = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
         id<MTLBuffer> b = nil;
         int pooled = 0;
-        // Suballocate 64 KiB-multiple sections up to 32 MiB from 256 MiB shared
-        // heaps; verify 16 KiB page alignment required by mach_vm_remap.
+        // Suballocate 64 KiB-multiple sections up to 32 MiB from shared heaps
+        // (64 MiB by default); verify 16 KiB page alignment required by mach_vm_remap.
         if (!deferred && a->len <= BUF_HEAP_MAX_ALLOC && (a->len & 0xffffull) == 0) {
             MTLSizeAndAlign sa = [device heapBufferSizeAndAlignWithLength:a->len options:opts];
-            if (sa.size > 0 && sa.size <= BUF_HEAP_BYTES) {
+            if (sa.size > 0) {
                 os_unfair_lock_lock(&buf_heap_lock);
-                if (!buf_heaps) buf_heaps = [NSMutableArray new];
-                NSUInteger count = buf_heaps.count;
-                for (NSUInteger k = 0; k < count; k++) {
-                    id<MTLHeap> h = buf_heaps[k];
-                    if ([h maxAvailableSizeWithAlignment:sa.align] >= sa.size) {
-                        id<MTLBuffer> cand = [h newBufferWithLength:a->len options:opts];
-                        if (cand && ((uintptr_t)cand.contents & 0x3fffull) == 0) {
-                            b = cand;
-                            pooled = 1;
-                            break;
+                NSUInteger heap_bytes = buf_heap_bytes();
+                if (sa.size <= heap_bytes) {
+                    if (!buf_heaps) buf_heaps = [NSMutableArray new];
+                    NSUInteger count = buf_heaps.count;
+                    for (NSUInteger k = 0; k < count; k++) {
+                        id<MTLHeap> h = buf_heaps[k];
+                        if ([h maxAvailableSizeWithAlignment:sa.align] >= sa.size) {
+                            id<MTLBuffer> cand = [h newBufferWithLength:a->len options:opts];
+                            if (cand && ((uintptr_t)cand.contents & 0x3fffull) == 0) {
+                                b = cand;
+                                pooled = 1;
+                                break;
+                            }
                         }
                     }
-                }
-                if (!b) {
-                    { NSUInteger kp[3]; keep_heaps(kp); prune_heap_pool_locked(buf_heaps, kp[2]); }
-                    MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
-                    hd.type = MTLHeapTypeAutomatic;
-                    hd.storageMode = MTLStorageModeShared;
-                    hd.cpuCacheMode = MTLCPUCacheModeDefaultCache;
-                    hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
-                    hd.size = BUF_HEAP_BYTES;
-                    id<MTLHeap> h = [device newHeapWithDescriptor:hd];
-                    if (h) {
-                        make_resident(h);
-                        [buf_heaps addObject:h];
-                        id<MTLBuffer> cand = [h newBufferWithLength:a->len options:opts];
-                        if (cand && ((uintptr_t)cand.contents & 0x3fffull) == 0) {
-                            b = cand;
-                            pooled = 1;
+                    if (!b) {
+                        { NSUInteger kp[3]; keep_heaps(kp); prune_heap_pool_locked(buf_heaps, kp[2]); }
+                        MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+                        hd.type = MTLHeapTypeAutomatic;
+                        hd.storageMode = MTLStorageModeShared;
+                        hd.cpuCacheMode = MTLCPUCacheModeDefaultCache;
+                        hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+                        hd.size = heap_bytes;
+                        id<MTLHeap> h = [device newHeapWithDescriptor:hd];
+                        if (h) {
+                            make_resident(h);
+                            [buf_heaps addObject:h];
+                            id<MTLBuffer> cand = [h newBufferWithLength:a->len options:opts];
+                            if (cand && ((uintptr_t)cand.contents & 0x3fffull) == 0) {
+                                b = cand;
+                                pooled = 1;
+                            }
                         }
                     }
                 }

@@ -82,10 +82,13 @@
 //! stored value per container, per pipeline and per report while the
 //! switch is off.
 //!
-//! mac: on this line unset or empty leaves nothing out ([`on_here`]: off
-//! until a game run across a cut shows it). `WINMAC_RAY_SKIP=activate,shadow`
-//! is the general default ([`DEFAULT`]); `0`, `off` and every named value
-//! mean what they say above.
+//! mac: on this line unset or empty leaves nothing out ([`on_here`]); the
+//! launcher sets `WINMAC_RAY_SKIP=resolve,activate,shadow`. A timed run left
+//! out about 650 resolves a frame and their clamps, and encoders a frame
+//! fell by about 600 with pass timers on; the dorm picture looked right and
+//! idle frame rate was unchanged (about 27.7 with and without them).
+//! `activate,shadow` is the general default ([`DEFAULT`]); `0`, `off` and
+//! every named value mean what they say above.
 
 // Used by `crate::pipeline` and `crate::draw`, which are only built for
 // Windows.
