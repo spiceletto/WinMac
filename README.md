@@ -103,7 +103,7 @@ Closing the progress window leaves preparation running. `WINMAC_PREWARM_WINDOW=0
 hides it. `WINMAC_PREWARM_JOBS` sets the worker count (default 4). The launcher
 leaves Metal pipeline creation to gameplay.
 
-When updating an existing build, rebuild the bridge for ABI 32 before running.
+When updating an existing build, rebuild the bridge for ABI 36 before running.
 
 ```sh
 sh tools/macos/metal-bridge.sh target/metal "$(brew --prefix)/bin/x86_64-w64-mingw32-gcc"

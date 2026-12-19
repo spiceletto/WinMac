@@ -93,7 +93,7 @@ fn prompt_keys(bindings: &bind::Bindings, menu: bool, mouse: bool) -> PromptKeys
     let mut keys: Vec<(C, Vec<u8>)> = actions.into_iter().map(|(control, names)| (control, of(names))).collect();
     // The left button presses X only unarmed (`lmb_melee`), so X's prompts (climb, smash) show its key; the mouse
     // is shown only when no key is bound to X. In menus the key still comes first, so the controls page shows one
-    // key per action and the left button stays the trigger there.
+    // key per action.
     if mouse && bindings.option("lmb_melee") != 0.0
         && let Some((_, x)) = keys.iter_mut().find(|(control, _)| *control == C::X)
     {

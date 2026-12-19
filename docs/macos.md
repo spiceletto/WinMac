@@ -96,7 +96,7 @@ After the "Classic PC" profile of earlier GPL-3.0-or-later projects (see [NOTICE
 | Backspace | B in play, including phone and menu prompts |
 | `[` / `]` | Mouse look slower / faster (the F10 Controls page's speed; aim speed, zoom and more are there too) |
 
-With no weapon out, the left button presses X to fight instead of the trigger. With a weapon out it is the shoot trigger. The prompt on screen decides when it shows X or RT: the left button does what the prompt shows, so a prompt for RT (such as nailing with no weapon out) is the trigger, and a prompt for X is the fight button even with a weapon out. With no prompt shown it fights with no weapon out and is the trigger with a weapon out (`WINMAC_PROMPT_INPUT=0` turns this off). Holding Tab (the weapon wheel) also keeps the left button as the trigger (F10's "Left click fights"). Holding the aim button (right button or Z) keeps it as the trigger too: hold the right and left buttons together (or Z and the left button) for a prompt that holds LT and RT together (LT is the aim button). A trackpad's right click cannot be held with its left click, so use Z and the left button there. The game's controls page shows the key that does each action: MOVE shows WASD, LOOK shows the mouse, and X prompts show B there (in play, X prompts show the left button when `lmb_melee` is on). The hotwire key V shows on the stick prompts only in play.
+With no weapon out, the left button presses X to fight instead of the trigger. With a weapon out it is the shoot trigger. The prompt on screen decides when it shows X or RT: the left button does what the prompt shows, so a prompt for RT (such as nailing with no weapon out) is the trigger, and a prompt for X is the fight button even with a weapon out. With no prompt shown it fights with no weapon out and is the trigger with a weapon out (`WINMAC_PROMPT_INPUT=0` turns this off). Holding Tab (the weapon wheel) also keeps the left button as the trigger (F10's "Left click fights"). Holding the aim button (right button) keeps it as the trigger too: hold the right and left buttons together for a prompt that holds LT and RT together (LT is the aim button). A trackpad's right click cannot be held with its left click; bind another `aim_key` in `controls.ini` for that. The game's controls page shows the key that does each action: MOVE shows WASD, LOOK shows the mouse, and X prompts show the bound key (B) first; the left button shows only when X has no key bound. The hotwire key V shows on the stick prompts only in play.
 
 **At the wheel** (car, boat, bike): W / S gas / brake, A / D steer, Space handbrake, Shift / Ctrl lean, left button shoot (RB), N horn, Z or Q radio, H headlights. F5 switches back to the on-foot keys.
 
@@ -183,7 +183,7 @@ feedback and audio on Apple Silicon and Rosetta, plus launcher settings timings.
 is a local text file of normalized peak amplitudes, one per line. All waveforms and devices are simulated.
 
 
-Build both halves of the bridge together (ABI 35). With the controller paired in macOS or attached by USB, run
+Build both halves of the bridge together (ABI 36). With the controller paired in macOS or attached by USB, run
 
 ```bash
 sh tools/macos/metal-bridge.sh target/metal /opt/homebrew/bin/x86_64-w64-mingw32-gcc
