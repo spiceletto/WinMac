@@ -447,6 +447,7 @@ fn materialize_at(
             w.wrap_id = next_wrap_id();
             w.owned = true;
             w.lazy.store(false, Ordering::Release);
+            w.last_used.store(crate::frame::current(), Ordering::Relaxed);
             LAZY[1].fetch_add(1, Ordering::Relaxed);
             LAZY[2].fetch_add(len as u64, Ordering::Relaxed);
             WRAPPED.fetch_add(len as u64, Ordering::Relaxed);
