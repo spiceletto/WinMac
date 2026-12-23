@@ -2109,16 +2109,12 @@ fn wrap_writable(m: &super::Metal, at: usize, len: usize, lazy: bool) -> Option<
 }
 
 fn wrap_attempt(m: &super::Metal, at: usize, len: usize, lazy: bool) -> WrapTry {
-    use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualProtect, VirtualQuery,
-    };
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
     let end = at.saturating_add(len);
     // A lazy step may reach here after the title unmapped or decommitted
     // part of it: `newBufferWithBytesNoCopy` then refuses the whole range.
     // Do not call the bridge for memory that is not all committed; keep the
-    // placeholder pending instead. One query pass checks that and remembers
-    // the protections to give back.
-    let mut regions = Vec::new();
+    // placeholder pending instead.
     let mut here = at;
     while here < end {
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
@@ -2129,28 +2125,13 @@ fn wrap_attempt(m: &super::Metal, at: usize, len: usize, lazy: bool) -> WrapTry 
             return WrapTry::Uncommitted;
         }
         let region_end = (info.BaseAddress as usize + info.RegionSize).min(end);
-        regions.push((here, region_end, info.Protect));
         here = region_end.max(here + 1);
     }
-    let mut changed = Vec::new();
-    for (from, to, protect) in regions {
-        if protect != PAGE_READWRITE && protect != PAGE_EXECUTE_READWRITE {
-            let mut old = 0;
-            // SAFETY: committed title memory, given its protection back below.
-            if unsafe { VirtualProtect(from as *const _, to - from, PAGE_READWRITE, &mut old) } != 0 {
-                changed.push((from, to - from, old));
-            }
-        }
-    }
-    let made = if lazy { m.wrap_deferred(at as *const u8, len) } else { m.wrap(at as *const u8, len) };
-    for (from, bytes, old) in changed {
-        let mut was = 0;
-        // SAFETY: as above.
-        unsafe { VirtualProtect(from as *const _, bytes, old, &mut was) };
-        // Any CPU write that landed while the page was temporarily read-write
-        // did not fault into `watch`; mark trackers over the range dirty.
-        crate::watch::notify_written(from, bytes);
-    }
+    // Read-only pages (the write watch's guards among them) are writable
+    // while the wrap is made, and given back what the watch decides then.
+    let made = crate::watch::writable_while(at, len, || {
+        if lazy { m.wrap_deferred(at as *const u8, len) } else { m.wrap(at as *const u8, len) }
+    });
     match made {
         Some(w) => WrapTry::Made(w),
         None => WrapTry::Refused,
